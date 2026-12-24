@@ -313,6 +313,58 @@ pub fn runs_along_seam(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId) -> Result<boo
     Ok(false)
 }
 
+/// [`move_seams_of`] on every face of `b` that has an edge of its boundary running along a seam
+/// of its surface ([`runs_along_seam`]; the seam edges themselves, the face on both sides of
+/// them, are no part of the boundary): a finished boolean's result. Reading the trims asks
+/// nothing of the checks, so the checks run on those faces only. A face that goes all the way
+/// round (it has a seam edge) is read with the trims it lacks made: a fresh result has none yet,
+/// and without them neither the reading nor the checks see the face. They are made on a copy, so
+/// a body with no such face is left exactly as it was.
+///
+/// # Errors
+/// As [`move_seams_of`].
+pub fn move_seams_beside_boundaries(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamHealed> {
+    let mut faces = Vec::new();
+    let mut read: Option<Brep> = None;
+    for f in b.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            continue;
+        }
+        let mut boundary = Vec::new();
+        let mut seamed = false;
+        for e in fp4::edges(b, f, None, false, None)? {
+            if edge::face_on_both_sides(b, e, f)? {
+                seamed = true;
+            } else {
+                boundary.push(e);
+            }
+        }
+        let read: &Brep = if seamed {
+            let copy = read.get_or_insert_with(|| b.clone_sharing_surface_caches());
+            if ignored(fp3::create_uv_trim_curves(k, copy, f, false, None))?.is_none() {
+                continue;
+            }
+            copy
+        } else {
+            b
+        };
+        if boundary
+            .iter()
+            .any(|&e| matches!(runs_along_seam(k, read, e, f), Ok(true)))
+        {
+            faces.push(f);
+            if seamed {
+                ignored(fp3::create_uv_trim_curves(k, b, f, false, None))?;
+            }
+        }
+    }
+    move_seams_of(k, b, &faces)
+}
+
 /// Which repairs [`heal_seams_of`] may make.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plans {

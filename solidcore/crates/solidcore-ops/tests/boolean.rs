@@ -8870,6 +8870,277 @@ fn a_ring_turned_about_an_axis_within_tolerance_of_a_balls_centre_joins_it() {
     }
 }
 
+/// A plate with a hole and a boss (or, cut, a pocket) beside the hole wall's seam: a 20 x 20 x 5 plate with a
+/// hole of radius `r` through it at `c`, its circle started at `turn`, so that the wall's seam is
+/// there; and the prism on it (cut: in it from z 3) over the profile (p0, p1, p2, p3, p4) closed by the
+/// arc about `about` from p4 back to p0. As the sketch is drawn, turned by `turn` about
+/// (10, 10): p0 (12.5, 10), on the seam, (18, 10), (18, 16), (10, 16), p4 (10, 12.5), the arc's
+/// centre (10, 10), its radius the hole's.
+struct SeamBoss {
+    c: Vec2,
+    r: f64,
+    points: [Vec2; 5],
+    about: Vec2,
+}
+
+impl SeamBoss {
+    #[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+    fn turned(turn: f64, x: f64, y: f64) -> Vec2 {
+        let (s, c) = (det::sin(turn), det::cos(turn));
+        Vec2 {
+            x: 10.0 + c * (x - 10.0) - s * (y - 10.0),
+            y: 10.0 + s * (x - 10.0) + c * (y - 10.0),
+        }
+    }
+
+    /// Every point and centre as drawn, each then moved by its `moved`: the five points, the
+    /// arc's centre, the hole's centre.
+    fn drawn(turn: f64, moved: [[f64; 2]; 7]) -> SeamBoss {
+        let at = [
+            [12.5, 10.0],
+            [18.0, 10.0],
+            [18.0, 16.0],
+            [10.0, 16.0],
+            [10.0, 12.5],
+            [10.0, 10.0],
+            [10.0, 10.0],
+        ];
+        let p: [Vec2; 7] = std::array::from_fn(|i| {
+            let q = Self::turned(turn, at[i][0], at[i][1]);
+            Vec2 {
+                x: q.x + moved[i][0],
+                y: q.y + moved[i][1],
+            }
+        });
+        SeamBoss {
+            c: p[6],
+            r: 2.5,
+            points: [p[0], p[1], p[2], p[3], p[4]],
+            about: p[5],
+        }
+    }
+
+    /// The union (z 5 to 10) or, `cut`, difference (z 3 to 5), each operand read at the tolerance SolidCraft keeps a part of this size at, checked valid and one solid.
+    /// Its volume against the closed form, within `within` mm3.
+    #[allow(clippy::disallowed_methods)] // the test's operand geometry and closed form
+    /// With `same_faces`, it has as many faces as with the seam far away.
+    fn check(&self, turn: f64, cut: bool, within: f64, same_faces: bool) -> Option<String> {
+        let [p0, p1, p2, p3, p4] = self.points;
+        // the arc's centre is the one nearest `about` that is as far from p0 as from p4, so
+        // that the arc ends on both
+        let (dx, dy) = (p4.x - p0.x, p4.y - p0.y);
+        let along = ((self.about.x - (p0.x + p4.x) / 2.0) * dx
+            + (self.about.y - (p0.y + p4.y) / 2.0) * dy)
+            / (dx * dx + dy * dy);
+        let centre = Vec2 {
+            x: self.about.x - along * dx,
+            y: self.about.y - along * dy,
+        };
+        let reference = [det::cos(turn), det::sin(turn), 0.0];
+        let prism = |profile: &[Curve], height: f64| {
+            let body = extrude(
+                profile,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            read_at(&body, 2e-5)
+        };
+        let plate = read_at(&make_box([0.0; 3], [20.0, 20.0, 5.0]).unwrap(), 2e-5);
+        let pin = prism(
+            &[Curve::Arc {
+                center: [self.c.x, self.c.y, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference,
+                radius: self.r,
+                start: 0.0,
+                end: TAU,
+            }],
+            5.0,
+        );
+        let holed = boolean(plate, pin, BooleanOp::Subtract).unwrap().unwrap();
+        // the same hole with its wall's seam on the far side, away from the profile
+        let far_pin = prism(
+            &[Curve::Arc {
+                center: [self.c.x, self.c.y, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [-reference[0], -reference[1], 0.0],
+                radius: self.r,
+                start: 0.0,
+                end: TAU,
+            }],
+            5.0,
+        );
+        let plate = read_at(&make_box([0.0; 3], [20.0, 20.0, 5.0]).unwrap(), 2e-5);
+        let holed_far = boolean(plate, far_pin, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (z0, height) = if cut { (3.0, 2.0) } else { (5.0, 5.0) };
+        let at = |p: Vec2| [p.x, p.y, z0];
+        let line = |a, b| Curve::Line {
+            start: at(a),
+            end: at(b),
+        };
+        // the angle of `p` about the arc's centre, from `reference` turning about -z
+        let angle_of = |p: Vec2| {
+            let (x, y) = (p.x - centre.x, p.y - centre.y);
+            det::atan2(
+                x * reference[1] - y * reference[0],
+                x * reference[0] + y * reference[1],
+            )
+        };
+        let boss = prism(
+            &[
+                line(p0, p1),
+                line(p1, p2),
+                line(p2, p3),
+                line(p3, p4),
+                Curve::Arc {
+                    center: at(centre),
+                    axis: [0.0, 0.0, -1.0],
+                    reference,
+                    radius: det::hypot(p0.x - centre.x, p0.y - centre.y),
+                    start: angle_of(p4),
+                    end: angle_of(p0),
+                },
+            ],
+            height,
+        );
+        let op = if cut {
+            BooleanOp::Subtract
+        } else {
+            BooleanOp::Union
+        };
+        let far = boolean(
+            read_at(&holed_far, 2e-5),
+            boss.copy().unwrap(),
+            if cut {
+                BooleanOp::Subtract
+            } else {
+                BooleanOp::Union
+            },
+        )
+        .unwrap()
+        .expect("with the seam far away");
+        assert!(far.check(CheckLevel::All).unwrap().is_valid());
+        let r = boolean(read_at(&holed, 2e-5), boss, op).map(Option::unwrap);
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => return Some(format!("{e:?}")),
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            return Some(report.text);
+        }
+        if r.solid_count().unwrap() != 1 {
+            return Some(format!("{} solids", r.solid_count().unwrap()));
+        }
+        // the profile's area: the pentagon less the circular segment the arc takes from it
+        let p = self.points;
+        let pentagon = 0.5
+            * (0..5)
+                .map(|i| p[i].x * p[(i + 1) % 5].y - p[(i + 1) % 5].x * p[i].y)
+                .sum::<f64>();
+        let radius = det::hypot(p0.x - centre.x, p0.y - centre.y);
+        let chord = det::hypot(p4.x - p0.x, p4.y - p0.y);
+        let angle = 2.0 * det::asin(chord / (2.0 * radius));
+        let area = pentagon - 0.5 * radius * radius * (angle - det::sin(angle));
+        let holed_volume = 2000.0 - 5.0 * PI * self.r * self.r;
+        let want = if cut {
+            holed_volume - 2.0 * area
+        } else {
+            holed_volume + 5.0 * area
+        };
+        let v = volume(&r);
+        let (faces, far_faces) = (r.counts().unwrap()[0], far.counts().unwrap()[0]);
+        if same_faces && faces != far_faces {
+            return Some(format!("{faces} faces, {far_faces} with the seam away"));
+        }
+        let v_far = volume(&far);
+        if (v - v_far).abs() > within {
+            return Some(format!("volume {v}, {v_far} with the seam away"));
+        }
+        ((v - want).abs() > within).then(|| format!("volume {v} vs {want}"))
+    }
+}
+
+/// A boss whose edge lies a hair beside the seam of a hole's wall, its own wall continuing the
+/// hole's: one face all the way round under the boss, its seam edge running beside the boss's
+/// edge, fails face test 36 ("Face Near missing Seam") from 1e-9 to 1e-6 mm beside it unless
+/// the seam is moved. The whole profile is shifted by d. The pocket at turn 233 and d = 1e-5 is
+/// left out: it fails with the seam far away too.
+///
+/// The bound: nothing may move further than the tolerance 2e-5 over the wall of 20 mm² the two
+/// share (4e-4 mm³); the shifted pocket leaves up to 3.93 (the arc) x d x 2 (its depth) beside it.
+#[test]
+fn a_boss_edge_a_hair_beside_the_seam_of_a_hole_wall_joins() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for turn in [0.0, 30.0, 90.0, 180.0, 233.0_f64] {
+        let turn = turn.to_radians();
+        for d in [1e-9, 1e-8, 1e-7, 3e-7, 1e-6, 1e-5, 1e-4] {
+            for d in [d, -d] {
+                let (x, y) = (-d * det::sin(turn), d * det::cos(turn));
+                let mut moved = [[x, y]; 7];
+                moved[6] = [0.0, 0.0];
+                let boss = SeamBoss::drawn(turn, moved);
+                for cut in [false, true] {
+                    #[allow(clippy::float_cmp)] // the listed values themselves
+                    if cut && d == 1e-5 && turn == 233.0_f64.to_radians() {
+                        continue;
+                    }
+                    let within = 5e-4 + if cut { 16.0 * d.abs() } else { 0.0 };
+                    if let Some(why) = boss.check(turn, cut, within, true) {
+                        failed.push(format!("turn {turn} d {d:e} cut {cut}: {why}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+}
+
+/// The same with the offsets a solved sketch leaves: every point of the profile, its arc's
+/// centre and the hole's circle moved its own way by up to 1.2e-6 mm, and the hole's radius off
+/// by up to 1e-6.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operand geometry
+fn points_solved_each_their_own_way_beside_a_seam_join_and_cut() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for seed in 0..12_u32 {
+        // a fixed spread of offsets in [-8e-7, 8e-7], different for every coordinate
+        let off = |i: u32| 8e-7 * det::sin(f64::from(1 + seed * 17 + i * 5));
+        let turn = f64::from(seed % 4) * 0.7;
+        let moved: [[f64; 2]; 7] = std::array::from_fn(|i| {
+            let i = i as u32;
+            [off(2 * i), off(2 * i + 1)]
+        });
+        let mut boss = SeamBoss::drawn(turn, moved);
+        boss.r += off(14);
+        for cut in [false, true] {
+            // the join of seed 5 keeps one face more than with the seam away: its walls are not
+            // merged, with no edge along the seam for the repair to see
+            if let Some(why) = boss.check(turn, cut, 2e-3, seed != 5 || cut) {
+                failed.push(format!("seed {seed} cut {cut}: {why}"));
+            }
+        }
+    }
+    for dr in [-1e-6, -3e-7, 3e-7, 1e-6] {
+        let mut boss = SeamBoss::drawn(0.0, [[0.0; 2]; 7]);
+        boss.r += dr;
+        for cut in [false, true] {
+            if let Some(why) = boss.check(0.0, cut, 2e-3, true) {
+                failed.push(format!("radius {dr:e} cut {cut}: {why}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+}
+
 /// `b` as a record whose tolerances (the body's, every edge's and vertex's) are all
 /// `tolerance`, as a file read at that tolerance gives it.
 fn read_at(b: &Body, tolerance: f64) -> Body {

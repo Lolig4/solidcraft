@@ -29,6 +29,7 @@ use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
+use solidcore::heal::periodic_seams::move_seams_beside_boundaries;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -116,12 +117,21 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 /// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
-/// ([`CoarserTolerance::cover`]).
+/// ([`CoarserTolerance::cover`]). A seam left a hair beside a face's boundary is moved off it
+/// ([`move_seams_beside_boundaries`]).
 fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     coarser.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
+    // A wall merged from two walls can end with an edge a hair beside its seam, which the
+    // check refuses (test 36). That shows only now, on the finished trims and tolerances. A
+    // face that cannot be moved stays as it is, for the check to name; only a stop ends here.
+    if let Err(e) = move_seams_beside_boundaries(k, r) {
+        if e.is_cancelled() {
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
