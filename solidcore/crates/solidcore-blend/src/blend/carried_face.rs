@@ -364,10 +364,13 @@ fn end_trace(
         let Some(n) = plane_normal(k, b, f, tol)? else {
             continue;
         };
-        let lean = n.dot(along);
-        if lean.abs() > 1.0 - SQUARE {
+        // square to the edge by the angle itself, not by the lean's cosine, which is within
+        // SQUARE of 1 up to 4.5e-5 rad: a slab cut square would miss such a face by a sliver
+        // thinner than a boolean can split
+        if n.dot(across).abs() <= SQUARE && n.dot(normal).abs() <= SQUARE {
             return Ok(Some(0.0));
         }
+        let lean = n.dot(along);
         if n.dot(normal).abs() > SQUARE || lean.abs() < LEAN {
             continue;
         }
