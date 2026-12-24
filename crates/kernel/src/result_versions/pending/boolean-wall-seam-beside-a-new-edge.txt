@@ -1,0 +1,1 @@
+boolean: a full-turn wall whose seam edge runs beside a new edge gets its seam moved
