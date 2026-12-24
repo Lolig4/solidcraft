@@ -78,6 +78,8 @@ pub use swept_volume::{swept_parts, swept_volume, swept_volume_along, swept_volu
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
 mod closing_groups_tests;
+#[cfg(test)]
+mod concave_scallop_tests;
 mod continuity;
 mod continuity_order;
 #[cfg(test)]
