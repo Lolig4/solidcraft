@@ -3566,6 +3566,32 @@ mod tests {
         }
     }
 
+    /// A rounded upright corner read back from STEP: deleting the ball and the two rounds that
+    /// meet on it lengthens the corner's cylinder, which stays one analytic cylinder face.
+    #[test]
+    fn a_lengthened_partial_cylinder_stays_one_cylinder() {
+        use crate::{FaceSurface, StepHeader, step_export_bodies, step_import};
+        let block = box_solid(Vec3::ZERO, Vec3::new(21.0, 17.0, 9.0)).unwrap();
+        let cut = box_solid(Vec3::new(18.0, -1.0, -1.0), Vec3::new(22.0, 3.0, 10.0)).unwrap();
+        let post = cylinder(Vec3::new(18.0, 3.0, 0.0), Vec3::Z, 3.0, 9.0).unwrap();
+        let notched = boolean(&block, &cut, BoolOp::Cut).unwrap().unwrap();
+        let rounded = boolean(&notched, &post, BoolOp::Union).unwrap().unwrap();
+        let chain = crate::tangent_chain(&rounded, &[Vec3::new(9.0, 0.0, 9.0), Vec3::new(21.0, 10.0, 9.0)]).unwrap();
+        let filleted = fillet(&rounded, &chain, 3.0).unwrap();
+        let text = step_export_bodies(&[crate::ExportBody { name: "a".into(), body: &filleted, color: None }], &StepHeader::default()).unwrap();
+        let input = step_import(&text).unwrap().bodies.remove(0).body;
+        // the ball and the two rounds: the faces wholly in the top 3 mm that are not flat
+        let flat = |i: usize| matches!(crate::face_surface(&input, i), Some(FaceSurface::Plane { .. }));
+        let top: Vec<usize> = faces_where(&input, |p| p.z > 6.0 - 1e-3).into_iter().filter(|&i| !flat(i)).collect();
+        assert_eq!(top.len(), 3, "{top:?}");
+        let healed = delete_faces(&input, &top).unwrap();
+        assert_eq!(healed.face_count(), 7);
+        let cylinders = (0..7).filter(|&i| matches!(crate::face_surface(&healed, i), Some(FaceSurface::Cylinder { .. }))).count();
+        assert_eq!(cylinders, 1);
+        let exact = 21.0 * 17.0 * 9.0 - (4.0 - std::f64::consts::PI) * 9.0 * 9.0 / 4.0;
+        assert!((volume(&healed) - exact).abs() < 0.5, "{}", volume(&healed));
+    }
+
     /// A vertex loop on a plate face must survive healing its through hole.
     #[test]
     fn delete_face_keeps_a_vertex_loop_when_healing_a_through_hole() {

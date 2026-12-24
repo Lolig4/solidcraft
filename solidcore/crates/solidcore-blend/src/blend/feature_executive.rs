@@ -103,6 +103,7 @@ use crate::error::{
     SM_ERR_NULL_POINTER,
 };
 use crate::geom::a_object::BooleanOperation;
+use crate::geom::attribute::AttributeStore;
 use crate::geom::context::{with_mark_lock, MarkType, ALL_MARKS};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
@@ -111,10 +112,16 @@ use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::knots::Side as KnotSide;
+use crate::surface::cone::p1::Cone;
+use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
+use crate::topology::brep::p2::OldSurface;
 use crate::topology::face::p3::{
     FaceBreps, FaceIntersectOptions, FaceIntersection, IntersectObjects,
 };
+use crate::topology::topology::NotifyRecords;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
 
@@ -2098,6 +2105,7 @@ pub fn remove_patch_rims(
     }
     vertices.sort_unstable();
     vertices.dedup();
+    keep_cylinders(k, base, &rims, supports, patch_faces)?;
     crate::topology::brep::p5::remove_topological_joins(k, base, &rims, &vertices)?;
     base.refresh_cached_topology();
     let naming = base.naming();
@@ -2106,6 +2114,270 @@ pub fn remove_patch_rims(
         crate::topology::loopuse::notify_ref,
         |e| crate::topology::scheme_owner_identity(naming, e),
     )
+}
+
+/// A patch that lengthens or widens a cylinder comes back as another surface lying on it. Where
+/// one bounds its cylindrical support, both faces get one analytic cylinder reaching over
+/// the two of them, so that joining them leaves the cylinder as it was.
+///
+/// # Errors
+/// Propagates errors from evaluating the surfaces and replacing them on the faces.
+fn keep_cylinders(
+    k: &mut Kernel,
+    base: &mut Brep,
+    rims: &[EdgeId],
+    supports: &[FaceId],
+    patch_faces: &[FaceId],
+) -> Result<()> {
+    let mut groups: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
+    for &e in rims {
+        let faces = edge::faces(base, e, None)?;
+        for &support in faces.iter().filter(|f| supports.contains(f)) {
+            for &patch in faces
+                .iter()
+                .filter(|&&f| f != support && patch_faces.contains(&f))
+            {
+                let group = groups.entry(support).or_default();
+                if !group.contains(&patch) {
+                    group.push(patch);
+                }
+            }
+        }
+    }
+    for (support, mut faces) in groups {
+        let Some(AnalyticSupport::Cylinder { placement, radius }) = base
+            .face(support)?
+            .surface
+            .as_ref()
+            .and_then(AnalyticSupport::of)
+        else {
+            continue;
+        };
+        // a spline, or a cone that only happens not to slope
+        faces.retain(|&f| {
+            let surface = base.face(f).ok().and_then(|f| f.surface.as_ref());
+            surface.is_some_and(|s| {
+                !matches!(
+                    AnalyticSupport::of(s),
+                    Some(AnalyticSupport::Cylinder { .. })
+                )
+            })
+        });
+        if faces.is_empty() {
+            continue;
+        }
+        faces.push(support);
+        widen_cylinder(
+            k,
+            base,
+            &faces,
+            placement.origin(),
+            placement.x_axis(),
+            placement.y_axis(),
+            radius,
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the surface of `support` itself already reaches over every point of `angles`
+/// (radians about the frame's z axis) and `heights` (along it). Joining the faces on it then
+/// needs no other surface.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a cylinder's frame and the reach asked about"
+)]
+fn cylinder_reaches(
+    k: &mut Kernel,
+    base: &Brep,
+    support: FaceId,
+    origin: Point3,
+    x_axis: Vec3,
+    y_axis: Vec3,
+    points: &[(f64, f64)],
+    (angle_slack, height_slack): (f64, f64),
+) -> Result<bool> {
+    const STEPS: u32 = 72;
+    let axis = x_axis.cross(y_axis);
+    let Some(surface) = base.face(support)?.surface.clone() else {
+        return Ok(false);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut angles = Vec::new();
+    for i in 0..=STEPS {
+        for j in 0..=STEPS {
+            let (s, t) = (
+                f64::from(i) / f64::from(STEPS),
+                f64::from(j) / f64::from(STEPS),
+            );
+            let uv = crate::math::Point2::new(
+                domain.min.x + s * (domain.max.x - domain.min.x),
+                domain.min.y + t * (domain.max.y - domain.min.y),
+            );
+            let d = surface.evaluate_point(k, uv)? - origin;
+            let height = d.dot(axis);
+            low = low.min(height);
+            high = high.max(height);
+            angles.push(d.dot(y_axis).atan2(d.dot(x_axis)));
+        }
+    }
+    let (gap, middle) = widest_gap(&mut angles);
+    // half the unused arc, none where the surface closes all round
+    let unused = if gap < std::f64::consts::TAU / 16.0 {
+        0.0
+    } else {
+        gap / 2.0
+    };
+    Ok(points.iter().all(|&(angle, height)| {
+        let off = (angle - middle).rem_euclid(std::f64::consts::TAU);
+        let off = off.min(std::f64::consts::TAU - off);
+        height >= low - height_slack && height <= high + height_slack && off >= unused - angle_slack
+    }))
+}
+
+/// The widest angle, in radians, between neighbours of `angles` round the circle, and the
+/// angle at its middle.
+fn widest_gap(angles: &mut [f64]) -> (f64, f64) {
+    angles.sort_by(f64::total_cmp);
+    let (mut gap, mut middle) = (0.0, 0.0);
+    for (i, &a) in angles.iter().enumerate() {
+        let next = angles
+            .get(i + 1)
+            .copied()
+            .or_else(|| angles.first().map(|a| a + std::f64::consts::TAU))
+            .unwrap_or(a);
+        if next - a > gap {
+            (gap, middle) = (next - a, a + (next - a) / 2.0);
+        }
+    }
+    (gap, middle)
+}
+
+/// Gives all of `faces` the one cylinder about the frame's z axis that covers them, its
+/// seam in the widest angle none of them uses. `faces` ends with the support. Leaves them
+/// alone unless each lies on it and the support's own surface falls short of them.
+fn widen_cylinder(
+    k: &mut Kernel,
+    base: &mut Brep,
+    faces: &[FaceId],
+    origin: Point3,
+    x_axis: Vec3,
+    y_axis: Vec3,
+    radius: f64,
+) -> Result<()> {
+    const STEPS: u32 = 24;
+    let axis = x_axis.cross(y_axis);
+    let mut tolerance = 0.0;
+    for &f in faces {
+        tolerance += crate::topology::face::p2::tolerance(base, f)?;
+    }
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut angles = Vec::new();
+    let mut points = Vec::new();
+    // whether each face's natural normal points away from the axis
+    let mut outward = Vec::new();
+    for &f in faces {
+        let face = base.face(f)?;
+        let domain = face.uv_domain;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(());
+        };
+        let at = |i: u32, j: u32| {
+            let (s, t) = (
+                f64::from(i) / f64::from(STEPS),
+                f64::from(j) / f64::from(STEPS),
+            );
+            crate::math::Point2::new(
+                domain.min.x + s * (domain.max.x - domain.min.x),
+                domain.min.y + t * (domain.max.y - domain.min.y),
+            )
+        };
+        for i in 0..=STEPS {
+            for j in 0..=STEPS {
+                let d = surface.evaluate_point(k, at(i, j))? - origin;
+                let height = d.dot(axis);
+                let radial = d - axis * height;
+                if (radial.length() - radius).abs() > tolerance {
+                    return Ok(());
+                }
+                low = low.min(height);
+                high = high.max(height);
+                let angle = radial.dot(y_axis).atan2(radial.dot(x_axis));
+                angles.push(angle);
+                points.push((angle, height));
+                if i == STEPS / 2 && j == STEPS / 2 {
+                    let normal =
+                        surface.evaluate_normal(k, at(i, j), KnotSide::Right, KnotSide::Right)?;
+                    outward.push(normal.dot(radial) > 0.0);
+                }
+            }
+        }
+    }
+    let Some(&support) = faces.last() else {
+        return Ok(());
+    };
+    if cylinder_reaches(
+        k,
+        base,
+        support,
+        origin,
+        x_axis,
+        y_axis,
+        &points,
+        (tolerance / radius, tolerance),
+    )? {
+        return Ok(());
+    }
+    let (gap, mut seam) = widest_gap(&mut angles);
+    // closed all round: the seam stays where the support had it
+    if gap < std::f64::consts::TAU / 16.0 {
+        seam = 0.0;
+    }
+    let x = x_axis * seam.cos() + y_axis * seam.sin();
+    let y = axis.cross(x);
+    for (&f, &out) in faces.iter().zip(&outward) {
+        let mut cylinder = Cone::new_cylinder_bounded(
+            origin + axis * low,
+            x,
+            y,
+            radius,
+            0.0,
+            360.0,
+            high - low,
+            false,
+            !out,
+            false,
+        );
+        cylinder.make_nurb(k)?;
+        let this = crate::topology::loopuse::notify_ref(EntityRef::Face(f));
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let key_of = |e: EntityRef| {
+            if e == EntityRef::Face(f) {
+                this
+            } else {
+                crate::topology::loopuse::notify_ref(e)
+            }
+        };
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        crate::topology::brep::p2::replace_surface(
+            k,
+            base,
+            &mut env,
+            f,
+            Surface::from(cylinder),
+            this,
+            OldSurface::Delete,
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 /// `SmFeature::RestoreFeature`: copies the feature B-rep's faces back into the base,

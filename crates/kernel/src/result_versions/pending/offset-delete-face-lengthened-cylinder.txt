@@ -1,0 +1,1 @@
+offset: Delete Face keeps a lengthened cylinder neighbour as one analytic cylinder
