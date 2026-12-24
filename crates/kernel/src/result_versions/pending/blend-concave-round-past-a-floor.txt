@@ -1,0 +1,1 @@
+blend: a concave round past a floor ends square where no single face covers its end
