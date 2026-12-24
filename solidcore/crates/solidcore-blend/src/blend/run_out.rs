@@ -35,8 +35,9 @@
 //! ([`RunOutSection::PastSide`] ending at the far edge), or with the far edge rolled past, is
 //! trimmed at its crease with the floor's plane carried on under the step.
 //!
-//! [`plan_to_square_ends`] plans a convex round that stops at the planes its edge ends on, where a
-//! face in such a plane covers only part of the round's end: a slab on part of a block's top.
+//! [`plan_to_square_ends`] plans a round that stops at the planes its edge ends on, where a face
+//! in such a plane covers only part of the round's end: a slab on part of a block's top, or a
+//! concave round whose floor goes on past the end face.
 //!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
@@ -245,6 +246,25 @@ pub enum SectionPiece {
 }
 
 impl RunOut {
+    /// The volume a concave round's fill adds from [`RunOut::from`] to [`RunOut::to`], where all
+    /// of it is open air: between the faces, which meet in the corner the arc's two contact
+    /// points are `t` from, `r t` less the arc's sector `r^2 sweep / 2`, along the length. `None`
+    /// for anything but a concave round carried along a line.
+    #[must_use]
+    pub fn fill_volume(&self) -> Option<f64> {
+        let RunOutSection::Round {
+            t0, radius, sweep, ..
+        } = self.section
+        else {
+            return None;
+        };
+        if !self.concave || self.about.is_some() {
+            return None;
+        }
+        let t = Vec2::new(t0[0], t0[1]).length();
+        Some(radius * (t - 0.5 * radius * sweep.abs()) * (self.to - self.from))
+    }
+
     /// The section's loop in space, in the order the section runs: for a prism's or a turn's
     /// profile, the application reading no coordinates of its own.
     #[must_use]
@@ -3136,8 +3156,8 @@ pub fn plan_chamfer_cut(
     Ok(Some(plans))
 }
 
-/// The run-outs of rounds of radius `each` on convex `edges` that end on planes square to them,
-/// for a round whose end no single face covers; `None` where that is not the case.
+/// The run-outs of rounds of radius `each` on `edges` that end on planes square to them, for a
+/// round whose end no single face covers; `None` where that is not the case.
 ///
 /// A slab that stands on part of a block's top meets the block's upright edge at a corner. A
 /// round of that edge wider than the slab's reach past the corner ends partly under the slab and
@@ -3146,8 +3166,16 @@ pub fn plan_chamfer_cut(
 /// ends' planes it takes off the part's material within its section, and nothing past them. So
 /// the prism runs from one end of the edge to the other and no further.
 ///
-/// A plan is made only where every edge is straight between flat faces and convex
-/// ([`flat_wedge`]), each face at its ends that is not its own is flat and square to it,
+/// The same holds for the fill of a concave edge. A rib flush across a ledge ends on the ledge's
+/// side, and where the ledge's top goes on past that side (a boss merged into it), the end of a
+/// round wider than the run of side face beside the rib stands partly on the side face and partly
+/// on the top. The round ends in the side's plane all the same. What the fill adds is then its
+/// section along the edge ([`RunOut::fill_volume`]), which the build holds it to, so anything
+/// standing in the way of the fill keeps the refusal.
+///
+/// A plan is made only where every edge is straight between flat faces ([`flat_wedge`]), no
+/// other edge at a concave edge's ends is concave ([`straight_wedge`]: the fill would end
+/// against a wall it has to run into), each face at its ends that is not its own is flat and square to it,
 /// at one end at least such faces miss a contact point of the round ([`ends_square`]), nothing
 /// else of the part meets the round's band on the edge's own faces ([`band_is_whole`]), and no
 /// two edges' sections come near each other (as [`plan`]).
@@ -3178,7 +3206,7 @@ pub fn plan_to_square_ends(
         let Some(w) = flat_wedge(k, b, e, tolerance)? else {
             return Ok(None);
         };
-        if w.concave {
+        if w.concave && straight_wedge(k, b, e, tolerance)?.is_none() {
             return Ok(None);
         }
         let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {

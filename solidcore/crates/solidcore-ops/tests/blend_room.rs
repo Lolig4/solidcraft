@@ -5518,3 +5518,78 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
 }
+
+/// A ledge with a rib flush across it and a round boss of the ledge's height merged into one side
+/// of the ledge beside the rib: the ledge's side face runs only `run` beside the rib's foot before
+/// the boss's top carries the floor on past it. A round of that foot wider than `run` ends partly on
+/// the side face and partly on the floor, in the side face's plane, so it adds its section,
+/// `(1 - pi / 4) r^2`, along the ledge's width. Placed also mirrored (the boss on the other side of
+/// the rib, or merged into the ledge's far side). A round narrower than `run` is the executives'.
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+#[test]
+fn a_concave_round_ends_square_where_its_floor_goes_on_past_the_end_face() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    // the boss, radius 5, its axis 3.5 off the side: it leaves the side at sqrt(25 - 12.25) from its
+    // axis, `run` short of the rib's face at x = 10
+    let off = det::sqrt(25.0 - 12.25);
+    for (width, run, r) in [
+        (3.0, 0.9, 0.7),
+        (3.0, 0.9, 1.0),
+        (3.0, 0.9, 3.0),
+        (3.0, 0.9, 4.5),
+        (7.0, 2.0, 3.0),
+        (7.0, 0.3, 1.5),
+    ] {
+        for (mirrored, far_side) in [(false, false), (true, false), (false, true), (true, true)] {
+            let axis = 10.0 - run - off;
+            // x mirrored about the rib's middle, x = 13
+            let x = |at: f64| if mirrored { 26.0 - at } else { at };
+            let y = if far_side { width + 3.5 } else { -3.5 };
+            let ledge = make_box(
+                [if mirrored { -4.0 } else { 0.0 }, 0.0, 0.0],
+                [30.0, width, 3.0],
+            )
+            .unwrap();
+            let boss = make_cylinder([x(axis), y, 0.0], 5.0, 3.0).unwrap();
+            let rib = make_box([10.0, 0.0, 3.0], [6.0, width, 6.0]).unwrap();
+            let b = union(union(ledge, boss), rib);
+            let sharp = volume(&b);
+            let e = edge_at(&b, [x(10.0), width / 2.0, 3.0]);
+            let what = format!(
+                "width {width}, run {run}, r {r}, mirrored {mirrored}, far side {far_side}"
+            );
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let want = sharp + (1.0 - PI / 4.0) * r * r * width;
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// The same ledge with a hook off the rib's face that reaches down into the corner: it leaves the
+/// face above where a round of 2 meets it and touches neither of the round's faces in its band,
+/// but the round's section cannot be carried past it. A refusal that leaves the body as it was,
+/// never a round through the hook.
+#[test]
+fn a_concave_square_end_does_not_fill_through_what_stands_in_its_way() {
+    use solidcore_ops::boolean::boolean;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let ledge = make_box([0.0; 3], [30.0, 3.0, 3.0]).unwrap();
+    let boss = make_cylinder([5.5, -3.5, 0.0], 5.0, 3.0).unwrap();
+    let rib = make_box([10.0, 0.0, 3.0], [6.0, 3.0, 6.0]).unwrap();
+    let arm = make_box([9.5, 0.8, 6.0], [0.5, 1.4, 0.5]).unwrap();
+    let post = make_box([9.5, 0.8, 3.3], [0.2, 1.4, 2.7]).unwrap();
+    let b = union(union(union(union(ledge, boss), rib), arm), post);
+    let sharp = volume(&b);
+    let e = edge_at(&b, [10.0, 0.4, 3.0]);
+    let made = blend(&b, Blend::Round, &[e], &[3.0], &[], Corners::Filled);
+    assert!(made.is_err(), "{made:?}");
+    assert!((volume(&b) - sharp).abs() < 1e-9);
+}

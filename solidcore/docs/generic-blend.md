@@ -1184,8 +1184,13 @@ under a slab that stands on part of a block's top, the slab's underside covers o
 and the block's top the other, in the same plane and facing the other way. Where the executives,
 which end a round on one face, refuse it, the round takes off the part's material within its section
 between the planes at its edge's ends (`blend::run_out::plan_to_square_ends`). Every face at the
-ends is square to the edge, and nothing else of the part meets the round's band. Test:
-`blend_room.rs` `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`.
+ends is square to the edge, and nothing else of the part meets the round's band. A concave round
+ends so too: where its floor goes on past the end face (a rib flush across a ledge, a boss merged
+into the ledge's side), the fill's section runs from one end of the edge to the other and the end
+stands in the side's plane, on the side face and on the floor. No other edge at its ends is
+concave, and the body must gain exactly the fill's section along the edge. Tests: `blend_room.rs`
+`a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it` and
+`a_concave_round_ends_square_where_its_floor_goes_on_past_the_end_face`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its

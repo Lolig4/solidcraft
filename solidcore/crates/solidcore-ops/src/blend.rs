@@ -5338,9 +5338,10 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
-            // (not upstream) a convex round that ends partly under a face and partly past that
-            // face's side, on one in the same plane (a slab on part of a block's top): the round
-            // stops at that plane. The executives end a round on one face
+            // (not upstream) a round that ends partly under a face and partly past that face's
+            // side, on one in the same plane (a slab on part of a block's top; a concave round
+            // whose floor goes on past the end face): the round stops at that plane. The
+            // executives end a round on one face
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
@@ -9662,6 +9663,14 @@ fn blend_running_out(
     } else {
         Vec::new()
     };
+    // what concave rounds that end square add ([`RunOut::fill_volume`]), which the result is
+    // held to: a fill that met anything else in the part would add less
+    let filled: f64 = if which == RunOutPlan::SquareEnds {
+        plans.iter().filter_map(|p| p.fill_volume()).sum()
+    } else {
+        0.0
+    };
+    let convex = plans.iter().any(|p| !p.concave);
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
@@ -9819,6 +9828,16 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    // with convex cuts in the same call the volume is not the fills' alone, and they are refused
+    if filled > 0.0
+        && (convex
+            || !solidcore::blend::run_out::same_volume(
+                out.volume(1e-12)?,
+                snapshot.volume(1e-12)? + filled,
+            ))
+    {
+        return Ok(None);
+    }
     // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
     // they open is one shell less, and they close none off
     if matches!(
@@ -10094,7 +10113,7 @@ enum RunOutPlan {
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
-    /// After the executives refused: convex rounds that stop at the planes square to their edges'
+    /// After the executives refused: rounds that stop at the planes square to their edges'
     /// ends, where the faces there cover only part of a round's end
     /// ([`solidcore::blend::run_out::plan_to_square_ends`]).
     SquareEnds,
