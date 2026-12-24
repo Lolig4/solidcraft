@@ -19199,3 +19199,179 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }
+
+/// A plate with a hole and a pocket beside the hole wall's seam: a 20 x 20 x 5 plate with a
+/// hole of radius `r` through it at `c`, its circle started at `turn`, so that the wall's seam is
+/// there; and the prism in it from z 3 over the profile (p0, p1, p2, p3, p4) closed by the
+/// arc about `about` from p4 back to p0. As the sketch is drawn, turned by `turn` about
+/// (10, 10): p0 (12.5, 10), on the seam, (18, 10), (18, 16), (10, 16), p4 (10, 12.5), the arc's
+/// centre (10, 10), its radius the hole's.
+struct SeamPocket {
+    c: Vec2,
+    r: f64,
+    points: [Vec2; 5],
+    about: Vec2,
+}
+
+impl SeamPocket {
+    #[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+    fn turned(turn: f64, x: f64, y: f64) -> Vec2 {
+        let (s, c) = (det::sin(turn), det::cos(turn));
+        Vec2 {
+            x: 10.0 + c * (x - 10.0) - s * (y - 10.0),
+            y: 10.0 + s * (x - 10.0) + c * (y - 10.0),
+        }
+    }
+
+    /// Every point and centre as drawn, each then moved by its `moved`: the five points, the
+    /// arc's centre, the hole's centre.
+    fn drawn(turn: f64, moved: [[f64; 2]; 7]) -> SeamPocket {
+        let at = [
+            [12.5, 10.0],
+            [18.0, 10.0],
+            [18.0, 16.0],
+            [10.0, 16.0],
+            [10.0, 12.5],
+            [10.0, 10.0],
+            [10.0, 10.0],
+        ];
+        let p: [Vec2; 7] = std::array::from_fn(|i| {
+            let q = Self::turned(turn, at[i][0], at[i][1]);
+            Vec2 {
+                x: q.x + moved[i][0],
+                y: q.y + moved[i][1],
+            }
+        });
+        SeamPocket {
+            c: p[6],
+            r: 2.5,
+            points: [p[0], p[1], p[2], p[3], p[4]],
+            about: p[5],
+        }
+    }
+
+    /// The plate less the pocket (z 3 to 5), each operand read at the tolerance SolidCraft keeps a part of this size at, checked valid and one solid.
+    /// Its volume against the closed form, within `within` mm3.
+    #[allow(clippy::disallowed_methods)] // the test's operand geometry and closed form
+    fn check(&self, turn: f64, within: f64) -> Option<String> {
+        let [p0, p1, p2, p3, p4] = self.points;
+        // the arc's centre is the one nearest `about` that is as far from p0 as from p4, so
+        // that the arc ends on both
+        let (dx, dy) = (p4.x - p0.x, p4.y - p0.y);
+        let along = ((self.about.x - (p0.x + p4.x) / 2.0) * dx
+            + (self.about.y - (p0.y + p4.y) / 2.0) * dy)
+            / (dx * dx + dy * dy);
+        let centre = Vec2 {
+            x: self.about.x - along * dx,
+            y: self.about.y - along * dy,
+        };
+        let reference = [det::cos(turn), det::sin(turn), 0.0];
+        let prism = |profile: &[Curve], height: f64| {
+            let body = extrude(
+                profile,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            read_at(&body, 2e-5)
+        };
+        let plate = read_at(&make_box([0.0; 3], [20.0, 20.0, 5.0]).unwrap(), 2e-5);
+        let pin = prism(
+            &[Curve::Arc {
+                center: [self.c.x, self.c.y, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference,
+                radius: self.r,
+                start: 0.0,
+                end: TAU,
+            }],
+            5.0,
+        );
+        let holed = boolean(plate, pin, BooleanOp::Subtract).unwrap().unwrap();
+        let (z0, height) = (3.0, 2.0);
+        let at = |p: Vec2| [p.x, p.y, z0];
+        let line = |a, b| Curve::Line {
+            start: at(a),
+            end: at(b),
+        };
+        // the angle of `p` about the arc's centre, from `reference` turning about -z
+        let angle_of = |p: Vec2| {
+            let (x, y) = (p.x - centre.x, p.y - centre.y);
+            det::atan2(
+                x * reference[1] - y * reference[0],
+                x * reference[0] + y * reference[1],
+            )
+        };
+        let pocket = prism(
+            &[
+                line(p0, p1),
+                line(p1, p2),
+                line(p2, p3),
+                line(p3, p4),
+                Curve::Arc {
+                    center: at(centre),
+                    axis: [0.0, 0.0, -1.0],
+                    reference,
+                    radius: det::hypot(p0.x - centre.x, p0.y - centre.y),
+                    start: angle_of(p4),
+                    end: angle_of(p0),
+                },
+            ],
+            height,
+        );
+        let r = boolean(read_at(&holed, 2e-5), pocket, BooleanOp::Subtract).map(Option::unwrap);
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => return Some(format!("{e:?}")),
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            return Some(report.text);
+        }
+        if r.solid_count().unwrap() != 1 {
+            return Some(format!("{} solids", r.solid_count().unwrap()));
+        }
+        // the profile's area: the pentagon less the circular segment the arc takes from it
+        let p = self.points;
+        let pentagon = 0.5
+            * (0..5)
+                .map(|i| p[i].x * p[(i + 1) % 5].y - p[(i + 1) % 5].x * p[i].y)
+                .sum::<f64>();
+        let radius = det::hypot(p0.x - centre.x, p0.y - centre.y);
+        let chord = det::hypot(p4.x - p0.x, p4.y - p0.y);
+        let angle = 2.0 * det::asin(chord / (2.0 * radius));
+        let area = pentagon - 0.5 * radius * radius * (angle - det::sin(angle));
+        let holed_volume = 2000.0 - 5.0 * PI * self.r * self.r;
+        let want = holed_volume - 2.0 * area;
+        let v = volume(&r);
+        ((v - want).abs() > within).then(|| format!("volume {v} vs {want}"))
+    }
+}
+
+/// A pocket whose edge lies 1e-4 mm beside the seam of a hole's wall, its own wall continuing
+/// the hole's: the two walls are one face within tolerance, its seam edge running beside the
+/// pocket's edge. The cut was refused ("Face Near missing Seam", face test 36, or an edge of no
+/// length on the seam); the seam edge is now split in again where no edge is. The whole profile
+/// is shifted by d = -1e-4, for several turns of the sketch.
+///
+/// The bound: nothing may move further than the tolerance 2e-5 over the wall of 20 mm² the two
+/// share (4e-4 mm³), and the shift leaves up to 3.93 (the arc) x d x 2 (its depth) beside it.
+#[test]
+fn a_pocket_edge_beside_the_seam_of_a_hole_wall_cuts() {
+    all_fixes();
+    let d = -1e-4;
+    let mut failed = Vec::new();
+    for turn in [0.0, 30.0, 90.0, 180.0, 233.0_f64] {
+        let turn = turn.to_radians();
+        let (x, y) = (-d * det::sin(turn), d * det::cos(turn));
+        let mut moved = [[x, y]; 7];
+        moved[6] = [0.0, 0.0];
+        if let Some(why) = SeamPocket::drawn(turn, moved).check(turn, 5e-4 + 16.0 * d.abs()) {
+            failed.push(format!("turn {turn}: {why}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+}

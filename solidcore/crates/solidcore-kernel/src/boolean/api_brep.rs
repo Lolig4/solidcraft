@@ -1583,7 +1583,7 @@ fn maybe_operand_self_intersects(
 /// Not upstream (tangency-labs/solidcraft#4280): the seam of each periodic face along the
 /// boolean's new edges `edges` moved off the face's boundary where the face fails a seam check
 /// ([`crate::heal::periodic_seams::move_seams_of`]: the widest gap the boundary leaves round
-/// the turn, the face's topology and every point of it unchanged).
+/// the turn, every point of the face unchanged).
 ///
 /// A seam is where the surface's parameterisation closes, not a feature of the body
 /// (docs/booleans.md, "Seams and poles"). An operand's seam can lie along the other operand's
@@ -1592,6 +1592,11 @@ fn maybe_operand_self_intersects(
 /// groove's edge 1.2e-5 beside the tube's seam where the flat face ends. The seam test refuses
 /// such a face (test 36, "Face Near missing Seam"), though the face is whole and its boundary
 /// stays on one side of the seam. Moved into the gap the face leaves, the seam meets no edge.
+///
+/// The same happens to a wall that goes all the way round: a pocket whose wall is the wall of a
+/// hole beside it within tolerance is merged with it into one face, and the pocket's edge at the
+/// hole's seam ends up a hair beside it. Its seam edge is taken out and split in again where no
+/// edge is.
 ///
 /// Only a face that a new edge runs along the seam of is checked
 /// ([`crate::heal::periodic_seams::runs_along_seam`]): an edge that crosses a seam, as a hole's

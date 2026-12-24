@@ -245,18 +245,21 @@ pub fn heal_periodic_seams(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamH
 }
 
 /// Moves the seam of each of `faces` that fails a seam or vertex-sector check (as
-/// [`heal_periodic_seams`] finds them) into the widest gap its boundary leaves round the turn,
-/// and nothing else: the face keeps its id, its edges and its vertices, and only its surface's
-/// parameterisation and its trims change ([`SeamHealKind::MovedSeam`]). A face with no such gap,
-/// or whose moved seam would not pass the checks or would grow a tolerance, is left as it was
-/// and listed in [`PeriodicSeamHealed::refused_faces`]. For an operation whose result names its
-/// faces and edges (a boolean, #4280): a seam is the surface's parameterisation, not a feature of
-/// the body, so moving it changes no point of the body.
+/// [`heal_periodic_seams`] finds them) into the widest gap its boundary leaves round the turn.
+/// The face keeps its id and every point of it. A face that stops short of a whole turn keeps its
+/// edges and vertices: only its surface's parameterisation and its trims change
+/// ([`SeamHealKind::MovedSeam`]). A face that goes all the way round needs a seam edge, so its
+/// old one goes and a new one is split in at the gap ([`SeamHealKind::SplitAtSeam`]), with the
+/// vertices where it meets the boundary. A face with no such gap, or whose moved seam would not
+/// pass the checks or would grow a tolerance, is left as it was and listed in
+/// [`PeriodicSeamHealed::refused_faces`]. For an operation whose result names its faces (a
+/// boolean, #4280): a seam is the surface's parameterisation, not a feature of the body, so
+/// moving it changes no point of the body.
 ///
 /// # Errors
 /// As [`heal_periodic_seams`].
 pub fn move_seams_of(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<PeriodicSeamHealed> {
-    heal_seams_of(k, b, faces, Plans::MoveOnly)
+    heal_seams_of(k, b, faces, Plans::MoveSeam)
 }
 
 /// Whether edge `e` runs along a seam of face `f`'s surface: in a periodic direction of the
@@ -315,8 +318,11 @@ pub fn runs_along_seam(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId) -> Result<boo
 enum Plans {
     /// Every repair [`build_candidate_plans`] offers.
     All,
-    /// Only a seam moved off the boundary ([`SeamHealKind::MovedSeam`]): no topology change.
-    MoveOnly,
+    /// Only a seam moved off the boundary: the surface turned under the face
+    /// ([`SeamHealKind::MovedSeam`]), or the seam edge of a face that goes all the way round
+    /// taken out and split in again elsewhere. No surface is rebuilt on another form, and no
+    /// seam edge is added to a face that had none.
+    MoveSeam,
 }
 
 fn heal_seams_of(
@@ -606,9 +612,11 @@ fn heal_face_direction(
     allowed: Plans,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
     let mut plans = build_candidate_plans(k, b, f, dir)?;
-    if allowed == Plans::MoveOnly {
-        plans.retain(|(kind, step)| {
-            *kind == SeamHealKind::MovedSeam && matches!(step, PlanStep::ReplaceSurface(_))
+    if allowed == Plans::MoveSeam {
+        plans.retain(|(kind, step)| match step {
+            PlanStep::ReplaceSurface(_) => *kind == SeamHealKind::MovedSeam,
+            PlanStep::DeleteSeamReplaceAndSplit(..) => true,
+            PlanStep::SplitAtSeam | PlanStep::ReplaceAndSplit(_) => false,
         });
     }
     if plans.is_empty() {
