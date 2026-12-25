@@ -1799,6 +1799,36 @@ fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
 }
 
+/// A cut that parts a body along faces it already had makes no face on either piece: the larger
+/// piece still keeps the name, not the 1 × 3 × 3 stub the body started as. A cut without the mark
+/// (saved before it) keeps the face order, as it rebuilt then.
+#[test]
+fn the_largest_piece_keeps_the_name_where_the_cut_made_no_face() {
+    for (marked, kept) in [(true, 500.0), (false, 9.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -1, -1], "length": 1, "width": 3, "height": 3, "body_name": "Part"}));
+        for (corner, size) in [([1, 0, 0], [1, 1, 1]), ([2, -5, -2], [10, 10, 5])] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "join", "targets": ["Part"]}),
+            );
+        }
+        let gap = json!({"corner": [1, 0, 0], "length": 1, "width": 1, "height": 1, "operation": "cut", "targets": ["Part"], "name": "Gap"});
+        run(&mut s, "solid.box", gap);
+        if !marked {
+            let at = s.doc.features.iter().position(|f| f.name == "Gap").unwrap();
+            let mut doc = (*s.doc).clone();
+            doc.features[at].measured_piece_order = false;
+            doc.features[at].name_kept_by = Some(Vec::new());
+            let loaded = solidcraft_doc::Document::from_json(&doc.to_json()).unwrap();
+            s = Session::new(loaded);
+        }
+        let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - kept).abs() < 1e-6, "marked {marked}: {volume}");
+    }
+}
+
 /// #29302: a component copied with Paste New copies its cut with an empty record, so the copy's
 /// plate keeps its name on its own largest piece (802 mm³, the post's top 16 mm³ is the cut's), as
 /// the original does, and its record names the copy's plate.

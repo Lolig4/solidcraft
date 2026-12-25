@@ -6792,6 +6792,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         name_kept_by,
+        measured_piece_order,
         section_face_order,
         pattern_names_in_order,
         pattern_names_by_place,
@@ -6836,6 +6837,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
+        && *measured_piece_order == b.measured_piece_order
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
