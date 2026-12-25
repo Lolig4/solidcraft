@@ -1,0 +1,1 @@
+blend: two rounds of a chain whose edges meet at a slight bend share a section whose trim lies on its edge on both, where on one it ran straight and a later Delete Face was refused

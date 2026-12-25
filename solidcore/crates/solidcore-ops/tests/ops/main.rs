@@ -179,6 +179,8 @@ mod round_ending_at_a_slight_bend;
 mod round_on_noisy_cylinders;
 #[path = "../round_runs_out_past_its_side_edge.rs"]
 mod round_runs_out_past_its_side_edge;
+#[path = "../round_section_at_a_slight_bend.rs"]
+mod round_section_at_a_slight_bend;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
 #[path = "../shell_circle_to_slot.rs"]
