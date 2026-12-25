@@ -382,6 +382,13 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
     let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
+    let out = match out {
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(e @ (KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+            or_refused(e, || attempts::run_opt("app.fillet.split_walls", || with_split_walls_joined(body, edges, radius, turn)))
+        }
+        out => out,
+    };
     let out = unless_overlapping(body, edges, radius, out);
     op.end(&out);
     out
@@ -442,6 +449,24 @@ pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
         let (e, code) = *refused;
         crate::failure::remember(e, code)
     })
+}
+
+/// The fillet of `body` with the flat walls beside the picks joined that are split where a split
+/// ends at a corner of the picks ([`crate::delete_face::pieces`]): four edges meet there for three,
+/// and the kernel's corner is built round the split. `None` where there is none.
+fn with_split_walls_joined(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+    let rec = crate::native::brep_record(body)?;
+    let picks = blend_edges(body, edges)?;
+    let Some(split) = crate::delete_face::pieces::at_corners(&rec, &picks, body.size().max(1e-9), body.split_keep()) else { return Ok(None) };
+    let Some(joined) = crate::delete_face::pieces::join(body, &rec, &split)? else { return Ok(None) };
+    let made = fillet_carrying(&joined, edges, radius, turn);
+    if let Err(e) = &made {
+        log::debug!("fillet: refused with the split walls joined too: {e}");
+    }
+    last_try(made.and_then(|(made, gone)| {
+        let history = crate::boolean_record::through(&made, 0, joined.history());
+        Ok((closed(body, made.with_checked_history(history, &crate::record::counts(&[body])))?, gone))
+    }))
 }
 
 /// Two equal rounds on the edges of a step that use up its riser and meet along one edge
