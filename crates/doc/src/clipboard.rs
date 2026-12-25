@@ -900,6 +900,14 @@ impl crate::Feature {
                             *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
                         }
                     }
+                    for sides in &mut link.curve_sides {
+                        // One face of them no longer known is no reason to take another: none then.
+                        *sides = sides
+                            .iter()
+                            .map(|n| remap_frozen_faces(n, ids, bodies, faces))
+                            .collect::<std::result::Result<_, _>>()
+                            .unwrap_or_default();
+                    }
                 }
             }
             K::FrameEndCap { ends, .. } => {

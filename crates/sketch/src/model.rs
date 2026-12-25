@@ -51,6 +51,13 @@ pub enum SketchError {
     Duplicate(String),
     #[error("invalid value: {0}")]
     Invalid(String),
+    /// A projected face read again has several edges the projected curve `curve` may be now, and
+    /// the sketch holds something on it: `name` is the edge it was projected from (one of its
+    /// faces where the edge had no name of its own).
+    #[error(
+        "projected curve `{curve}` may be any of several edges of the face now; last geometry retained: pick the face again to update the projection"
+    )]
+    AmbiguousEdge { curve: String, name: String },
     /// Cap hit on points, curves or constraints ([`crate::limits::max_points`] and the others).
     /// Insert SVG/DXF of a dense drawing (a floorplan) often hits this; scale alone does not
     /// reduce how many curves the file has, and the limit can be raised (#10874).

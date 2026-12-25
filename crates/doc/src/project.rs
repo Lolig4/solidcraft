@@ -273,6 +273,9 @@ pub struct Resolved {
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
+    /// With `edge_names`, the faces across each piece's edge from the projected face
+    /// ([`Link::curve_sides`]).
+    pub edge_sides: Vec<Vec<String>>,
 }
 
 impl Default for Resolved {
@@ -290,6 +293,7 @@ impl Default for Resolved {
             edge_names: Vec::new(),
             scan_fit: false,
             cut_at_edge: false,
+            edge_sides: Vec::new(),
         }
     }
 }
@@ -705,7 +709,16 @@ fn resolved_bytes(value: &Resolved) -> usize {
         .capacity()
         .saturating_mul(std::mem::size_of::<String>())
         .saturating_add(value.edge_names.iter().map(String::capacity).sum::<usize>());
-    geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names)
+    let edge_sides = value
+        .edge_sides
+        .iter()
+        .map(|sides| {
+            std::mem::size_of::<Vec<String>>()
+                .saturating_add(sides.capacity().saturating_mul(std::mem::size_of::<String>()))
+                .saturating_add(sides.iter().map(String::capacity).sum::<usize>())
+        })
+        .sum::<usize>();
+    geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names).saturating_add(edge_sides)
 }
 
 struct CacheNode {
@@ -1089,7 +1102,7 @@ fn resolve_uncached(
     let mut face_index = None;
     let mut edge_index = None;
     let mut vertex_index = None;
-    let mut edge_names = Vec::new();
+    let mut edge_names: Vec<SourceEdge> = Vec::new();
     let mut cut_at_edge = false;
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
@@ -1165,7 +1178,7 @@ fn resolve_uncached(
                             exact.extend(face_exact);
                             Vec::new()
                         } else {
-                            let (g, names) = projected_edges_named(target, &mesh, plane, &edges)?;
+                            let (g, names) = projected_edges_named(target, &mesh, plane, &edges, Some(f as usize))?;
                             let (g, names) = closed_by_silhouettes(target, plane, f as usize, g, names);
                             let before = g.len();
                             let g = if certified_planar_construction(target, f as usize) { merge_family_lines(g)? } else { g };
@@ -1458,7 +1471,7 @@ fn resolve_uncached(
     if geom.is_empty() && wires.is_empty() {
         return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe_with(&|id| doc.feature_label(id)))));
     }
-    let edge_names = names_kept(edge_names, geom.len(), &geom);
+    let (edge_names, edge_sides) = names_and_sides(names_kept(edge_names, geom.len(), &geom));
     let edge_names = if kind == LinkKind::Intersect && edge_names.is_empty() {
         match &source {
             LinkSource::Body { body } | LinkSource::Face { body, .. } => {
@@ -1482,6 +1495,7 @@ fn resolve_uncached(
         edge_names,
         scan_fit: used_scan_fit,
         cut_at_edge,
+        edge_sides,
     })
 }
 
@@ -2807,21 +2821,43 @@ fn projection_links(geometry: Vec<solidcraft_kernel::projection::Projection>) ->
 ///
 /// With each piece, the persistent name of the edge it comes from, when
 /// that name follows exact history (the faces it separates do, and it is not one of several edges
-/// between them numbered by where they lie); empty otherwise, and for a mesh body.
-fn projected_edges_named(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, edges: &[usize]) -> Result<(Vec<LinkGeom>, Vec<String>)> {
+/// between them numbered by where they lie); empty otherwise, and for a mesh body. Of the edges of
+/// one `face`, also the faces across them.
+fn projected_edges_named(
+    body: &crate::ModelBody,
+    mesh: &Mesh,
+    plane: &Plane,
+    edges: &[usize],
+    face: Option<usize>,
+) -> Result<(Vec<LinkGeom>, Vec<SourceEdge>)> {
     let (mut out, owners) = projected_edges_owned(body, mesh, plane, edges)?;
     if body.body.is_mesh() {
         meet_at_shared_ends(&mut out, order::join_tolerance(mesh));
     }
     let named = (!body.body.is_mesh()).then(|| crate::name_lookup::BodyEdges::new(body));
     let name = |e: usize| named.as_ref().filter(|n| n.verified(e)).and_then(|n| n.name(e)).unwrap_or_default().to_string();
-    let names = owners.into_iter().map(name).collect();
+    let across = |e: usize| named.as_ref().zip(face).map(|(n, face)| n.across(e, face)).unwrap_or_default();
+    let names = owners.into_iter().map(|e| SourceEdge { name: name(e), sides: across(e) }).collect();
     Ok((out, names))
+}
+
+/// The model edge a projected piece comes from.
+#[derive(Clone, Debug, Default)]
+struct SourceEdge {
+    /// See [`Resolved::edge_names`].
+    name: String,
+    /// See [`Resolved::edge_sides`].
+    sides: Vec<String>,
+}
+
+/// [`Resolved::edge_names`] and [`Resolved::edge_sides`] of pieces.
+fn names_and_sides(edges: Vec<SourceEdge>) -> (Vec<String>, Vec<Vec<String>>) {
+    edges.into_iter().map(|e| (e.name, e.sides)).unzip()
 }
 
 /// The names of `geom`'s pieces (see [`Resolved::edge_names`]) after a pass that keeps each piece
 /// where it was unless it joins pieces together: kept while the pass gave as many pieces back.
-fn names_kept(names: Vec<String>, before: usize, geom: &[LinkGeom]) -> Vec<String> {
+fn names_kept<T>(names: Vec<T>, before: usize, geom: &[LinkGeom]) -> Vec<T> {
     if names.len() == before && geom.len() == before { names } else { Vec::new() }
 }
 
@@ -3319,7 +3355,7 @@ fn resolve_named_face(
     let index = u32::try_from(index).map_err(|_| DocError::Invalid("named projection face index exceeds limit".into()))?;
     let mut section_mesh_faces = 0;
     let mut used_scan_fit = false;
-    let mut edge_names = Vec::new();
+    let mut edge_names: Vec<SourceEdge> = Vec::new();
     let mut wires = Vec::new();
     let mut exact = Vec::new();
     let geom = if kind == LinkKind::Intersect {
@@ -3341,7 +3377,7 @@ fn resolve_named_face(
             exact = face_exact;
             Vec::new()
         } else {
-            let (geom, names) = projected_edges_named(target, &mesh, plane, &edges)?;
+            let (geom, names) = projected_edges_named(target, &mesh, plane, &edges, Some(index as usize))?;
             let (geom, names) = closed_by_silhouettes(target, plane, index as usize, geom, names);
             let before = geom.len();
             let geom = merge_split_circles(geom);
@@ -3353,6 +3389,7 @@ fn resolve_named_face(
     if geom.is_empty() && wires.is_empty() {
         return Err(DocError::Invalid("named face projects to nothing on this sketch plane".into()));
     }
+    let (edge_names, edge_sides) = names_and_sides(edge_names);
     let resolved = Resolved {
         section_mesh_faces,
         geom,
@@ -3362,6 +3399,7 @@ fn resolve_named_face(
         face_index,
         edge_names,
         scan_fit: used_scan_fit,
+        edge_sides,
         ..Default::default()
     };
     cache_insert(&lookup, resolved.clone());
@@ -3501,7 +3539,7 @@ pub fn resolve_face_indices(
     let selected: std::collections::BTreeSet<_> = indices.iter().copied().collect();
     let mut section_mesh_faces = 0;
     let mut geometry = Vec::new();
-    let mut edge_names = Vec::new();
+    let mut edge_names: Vec<SourceEdge> = Vec::new();
     let mut wires = Vec::new();
     let mut exact = Vec::new();
     if kind == LinkKind::Intersect {
@@ -3575,7 +3613,7 @@ pub fn resolve_face_indices(
                     }
                 }
             }
-            let (pieces, names) = projected_edges_named(body, &mesh, plane, &edges)?;
+            let (pieces, names) = projected_edges_named(body, &mesh, plane, &edges, indices.first().copied())?;
             // Only a single face's pieces are named: a family's edges are its outline, not one face's.
             let pieces = if let [index] = indices {
                 let (pieces, names) = closed_by_silhouettes(body, plane, *index, pieces, names);
@@ -3604,6 +3642,7 @@ pub fn resolve_face_indices(
     if geometry.is_empty() && wires.is_empty() {
         return Err(lost("anchored projection boundaries"));
     }
+    let (edge_names, edge_sides) = names_and_sides(edge_names);
     let resolved = Resolved {
         section_mesh_faces,
         geom: merge_split_circles(geometry),
@@ -3617,6 +3656,7 @@ pub fn resolve_face_indices(
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         cut_at_edge: false,
+        edge_sides,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -4459,12 +4499,14 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     let geom = saved_spline_copies(sk, &l.id, geom);
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
+                    // A spline given back in the pieces a saved link holds is matched by its name.
+                    let edge_sides = if geom.len() == r.edge_sides.len() { r.edge_sides.as_slice() } else { &[] };
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
-                        sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
+                        sk.update_link_sided(&l.id, &geom, &edge_names, edge_sides, &pieces)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
                     }
@@ -4540,6 +4582,11 @@ pub(crate) fn refresh_sketch_links_with(
                                 l.source.describe_with(&|id| doc.feature_label(id))
                             ));
                         }
+                    }
+                    // Which of several edges a held curve is now can't be told: the sketch fails, as
+                    // for a face or edge its name no longer finds, rather than go on with one.
+                    Err(solidcraft_sketch::SketchError::AmbiguousEdge { name, .. }) => {
+                        lost_by_name.push(lose_named(doc, sk, l, &name, lost_names, &mut warn))
                     }
                     Err(e) => {
                         sk.set_link_lost(&l.id, true);
@@ -5938,7 +5985,7 @@ fn without_interior_lines(geom: Vec<LinkGeom>, tol: f64) -> (Vec<LinkGeom>, Opti
 
 /// `names`, one per piece of a list `before` long, after the sorted `dropped` indexes are removed.
 /// Empty when `names` is not one per piece: a name then cannot be put on the piece it came from.
-fn names_after_drops(names: Vec<String>, before: usize, dropped: Option<&[usize]>) -> Vec<String> {
+fn names_after_drops<T>(names: Vec<T>, before: usize, dropped: Option<&[usize]>) -> Vec<T> {
     if names.len() != before {
         return Vec::new();
     }
@@ -5959,17 +6006,11 @@ fn names_after_drops(names: Vec<String>, before: usize, dropped: Option<&[usize]
 /// `geom`, the edge each piece was projected from. A dropped line loses its name. A silhouette
 /// is a new piece, and the pieces are then joined and drawn once, which can reorder them, so
 /// that path keeps no names: a name indexed by the pieces that went in would land on another.
-fn closed_by_silhouettes(
-    body: &crate::ModelBody,
-    plane: &Plane,
-    face: usize,
-    geom: Vec<LinkGeom>,
-    names: Vec<String>,
-) -> (Vec<LinkGeom>, Vec<String>) {
+fn closed_by_silhouettes<T>(body: &crate::ModelBody, plane: &Plane, face: usize, geom: Vec<LinkGeom>, names: Vec<T>) -> (Vec<LinkGeom>, Vec<T>) {
     use solidcraft_kernel::hlr;
     let size = body.body.size().max(1e-9);
     let tol = size * 1e-6;
-    let outline = |geom: Vec<LinkGeom>, names: Vec<String>| {
+    let outline = |geom: Vec<LinkGeom>, names: Vec<T>| {
         let before = geom.len();
         let (geom, dropped) = without_interior_lines(geom, tol);
         (geom, names_after_drops(names, before, dropped.as_deref()))

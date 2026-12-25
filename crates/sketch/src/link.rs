@@ -495,6 +495,14 @@ pub struct Link {
     /// the order they had among themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_edges: Vec<String>,
+    /// For a projected face, the faces across each curve's edge from it, in the order of the
+    /// curves: the names of the face on the other side without what told its pieces apart, and of
+    /// the faces merged into it. An edge whose own name is not exact, or names a face that has
+    /// since been split, or parted from one it was flush with, is found by them, as long as one
+    /// edge of the face can be it (see [`Sketch::update_link_sided`]). Empty for a curve whose edge has no such
+    /// exactly known face, for a link saved before, and for any other link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curve_sides: Vec<Vec<String>>,
     /// Complete single-loop boundary saved before exact whole-body projection. Only the
     /// design-format migration sets this: downstream curve picks keep naming this source's
     /// entire region when rebuilding the projection changes its curves and identifiers.
@@ -603,6 +611,7 @@ impl Link {
             edge_name: None,
             vertex_name: None,
             curve_edges: Vec::new(),
+            curve_sides: Vec::new(),
             profile_boundary: Vec::new(),
             auto_face: false,
             lost: false,
@@ -616,6 +625,32 @@ impl Link {
             read_planes: None,
         }
     }
+}
+
+/// What [`Sketch::pair_by_sides`] found.
+struct SidePairs {
+    /// (held curve, fresh piece): one edge, each once.
+    pairs: Vec<(usize, usize)>,
+    /// The held curves left that some piece left may be.
+    unsure: Vec<Unsure>,
+}
+
+struct Unsure {
+    held: usize,
+    /// The pieces it may be.
+    fresh: Vec<usize>,
+}
+
+impl SidePairs {
+    /// The piece each held curve is, when they are `n` pieces and all of them are paired.
+    fn whole(&self, n: usize) -> Option<Vec<usize>> {
+        (self.pairs.len() == n && self.pairs.iter().enumerate().all(|(k, (i, _))| k == *i)).then(|| self.pairs.iter().map(|(_, j)| *j).collect())
+    }
+}
+
+/// `sides` as a link of `curves` curves keeps them: one list for each, or none at all.
+fn sides_kept(sides: Vec<Vec<String>>, curves: usize) -> Vec<Vec<String>> {
+    if sides.len() == curves && sides.iter().any(|s| !s.is_empty()) { sides } else { Vec::new() }
 }
 
 /// For the pieces of one face read twice, the fresh piece each held one is (as indices into
@@ -2209,11 +2244,17 @@ impl Sketch {
     /// or refreshed from. Only a link whose curves are `geom` one for one keeps them; any other
     /// keeps none (see [`Link::curve_edges`]).
     pub fn set_link_curve_edges(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) {
+        self.set_link_curve_sources(id, geom, names, &[]);
+    }
+
+    /// [`Sketch::set_link_curve_edges`], with the faces across each edge ([`Link::curve_sides`]).
+    pub fn set_link_curve_sources(&mut self, id: &str, geom: &[LinkGeom], names: &[String], sides: &[Vec<String>]) {
         let one_for_one = self.link(id).is_some_and(|l| layout(geom, l.kind).is_ok_and(|lay| lay.curves.len() == geom.len() && lay.lone.is_empty()))
             && names.len() == geom.len()
             && self.link_curves(id).len() == geom.len();
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.curve_edges = if one_for_one { names.to_vec() } else { Vec::new() };
+            link.curve_sides = if one_for_one && link.kind == LinkKind::Project { sides_kept(sides.to_vec(), geom.len()) } else { Vec::new() };
         }
     }
 
@@ -2241,18 +2282,43 @@ impl Sketch {
     /// index): the pieces a saved link holds one edge in, given back cut where it held them,
     /// share that edge's name, which alone cannot tell them apart.
     pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, pieces, false)
+        self.update_link_sided(id, geom, names, &[], pieces)
+    }
+
+    /// [`Sketch::update_link_named_pieces`], with the faces across each piece's edge from the
+    /// projected face ([`Link::curve_sides`]). A held curve its edge's name does not find is the
+    /// one edge with a face across it that was across the held one; where several edges have
+    /// one, the one between the same neighbours round the boundary. Where that leaves more than
+    /// one, the update fails ([`SketchError::AmbiguousEdge`]) and the sketch is as it was, if the
+    /// sketch holds something on the curve that did not find its place on one of those edges.
+    pub fn update_link_sided(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        names: &[String],
+        sides: &[Vec<String>],
+        pieces: &[(usize, usize)],
+    ) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, sides, pieces, false)
     }
 
     /// [`Sketch::update_link_named_detail`] for a source picked on purpose to replace the link's
     /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
     /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
-    pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, &[], true)
+    pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String], sides: &[Vec<String>]) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, sides, &[], true)
     }
 
-    /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
-    fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+    /// [`Sketch::update_link_sided`]; with `picked`, [`Sketch::relink`].
+    fn update_link_from(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        names: &[String],
+        sides: &[Vec<String>],
+        pieces: &[(usize, usize)],
+        picked: bool,
+    ) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2266,10 +2332,15 @@ impl Sketch {
             !v.is_empty() && v.iter().all(|n| !n.is_empty() && seen.insert(n.as_str()))
         };
         let stored = self.link(id).map(|l| l.curve_edges.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| edge.iter().cloned().collect());
+        let by_side = if picked { None } else { self.pair_by_sides(id, &stored, geom, names, sides) };
         let mut precomputed_lay: Option<Layout> = None;
         let by_name: Option<Vec<usize>> = if names.len() == geom.len() && stored.len() == geom.len() && self.link_curves(id).len() == stored.len() {
             if unique(&stored) && unique(names) {
                 stored.iter().map(|n| names.iter().position(|m| m == n)).collect::<Option<Vec<usize>>>()
+            } else if let Some(order) = by_side.as_ref().and_then(|s| s.whole(geom.len())) {
+                Some(order)
+            } else if by_side.as_ref().is_some_and(|s| !s.unsure.is_empty()) {
+                None
             } else if let Some((order, lay)) = self.order_by_partial_names(id, &stored, geom, names) {
                 precomputed_lay = Some(lay);
                 Some(order)
@@ -2339,6 +2410,10 @@ impl Sketch {
             Some(order) => order.iter().filter_map(|j| Some((geom.get(*j)?.clone(), names.get(*j)?.clone()))).unzip(),
             None => (geom.to_vec(), names.to_vec()),
         };
+        let sides: Vec<Vec<String>> = match &by_name {
+            Some(order) => order.iter().map(|j| sides.get(*j).cloned().unwrap_or_default()).collect(),
+            None => sides.to_vec(),
+        };
         // A missing or split neighbour does not erase another edge's identity.
         // Only a name occurring once in each reading covers one whole edge.
         let indices = |names: &[String]| {
@@ -2357,6 +2432,9 @@ impl Sketch {
         // The cut pieces of one held edge are known by place along it (only when `geom` was not
         // reordered by name, which keeps the given piece indices).
         if by_name.is_none() {
+            if let Some(by_side) = &by_side {
+                identities.clone_from(&by_side.pairs);
+            }
             let held = self.link_curves(id).len();
             for &(old, fresh) in pieces {
                 if old < held && fresh < geom.len() && !identities.iter().any(|(o, f)| *o == old || *f == fresh) {
@@ -2368,16 +2446,139 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
+        // The held curves whose edge can't be told that the sketch's constraints name, with those
+        // constraints. The sketch is kept for them alone.
+        let unsure: Vec<(&Unsure, String, Vec<String>)> = by_side
+            .iter()
+            .flat_map(|s| &s.unsure)
+            .filter(|_| by_name.is_none())
+            .filter_map(|u| {
+                let ci = *self.link_curves(id).get(u.held)?;
+                let on: Vec<String> = self.constraints.iter().filter(|k| k.kind.indices().1.contains(&ci)).map(|k| k.id.clone()).collect();
+                (!on.is_empty()).then(|| Some((u, self.curves.get(ci)?.id.clone(), on))).flatten()
+            })
+            .collect();
+        let saved = (!unsure.is_empty()).then(|| self.clone());
         let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        if let Some(saved) = saved {
+            let now = self.link_curves(id);
+            let lost = unsure.into_iter().find(|(u, curve, on)| {
+                let at = now.iter().position(|c| self.curves.get(*c).is_some_and(|c| c.id == *curve));
+                let fresh = at.and_then(|k| read.as_ref()?.get(k).copied());
+                fresh.is_none_or(|j| !u.fresh.contains(&j)) || on.iter().any(|k| update.dropped.contains(k))
+            });
+            if let Some((u, curve, _)) = lost {
+                let named = stored.get(u.held).filter(|n| !n.is_empty()).cloned();
+                let across = || saved.link(id).and_then(|l| l.curve_sides.get(u.held)?.first().cloned());
+                let name = named.or_else(across).unwrap_or_default();
+                *self = saved;
+                return Err(SketchError::AmbiguousEdge { curve, name });
+            }
+        }
+        let now_sides: Vec<Vec<String>> = match &read {
+            Some(read) if sides.len() == geom.len() => read.iter().filter_map(|j| sides.get(*j).cloned()).collect(),
+            _ => Vec::new(),
+        };
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
         };
-        let keep = edges.len() == self.link_curves(id).len();
+        let held = self.link_curves(id).len();
+        let keep = edges.len() == held;
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.curve_edges = if keep { edges } else { Vec::new() };
+            link.curve_sides = if link.kind == LinkKind::Project { sides_kept(now_sides, held) } else { Vec::new() };
         }
         Ok(update)
+    }
+
+    /// Which piece of `geom`, a fresh reading of projected face `id`, each held curve is, by the
+    /// names of the edges and the faces across them (see [`Sketch::update_link_sided`]). `None`
+    /// for a link saved without those faces or a reading that has none.
+    fn pair_by_sides(&self, id: &str, stored: &[String], geom: &[LinkGeom], names: &[String], sides: &[Vec<String>]) -> Option<SidePairs> {
+        const MOST: usize = 512;
+        let link = self.link(id).filter(|l| l.kind == LinkKind::Project)?;
+        let held = &link.curve_sides;
+        let curves = self.link_curves(id);
+        let (n, m) = (curves.len(), geom.len());
+        if n == 0 || m == 0 || n > MOST || m > MOST || [held.len(), stored.len()] != [n; 2] || [names.len(), sides.len()] != [m; 2] {
+            return None;
+        }
+        let once = |v: &[String], name: &str| v.iter().filter(|x| *x == name).count() == 1;
+        let mut of_held: Vec<Option<usize>> = stored
+            .iter()
+            .map(|name| names.iter().position(|x| x == name).filter(|_| !name.is_empty() && once(stored, name) && once(names, name)))
+            .collect();
+        let mut of_fresh: Vec<Option<usize>> = (0..m).map(|j| of_held.iter().position(|x| *x == Some(j))).collect();
+        let may: Vec<Vec<usize>> =
+            held.iter().map(|a| sides.iter().enumerate().filter(|(_, b)| a.iter().any(|name| b.contains(name))).map(|(j, _)| j).collect()).collect();
+        let lay = layout(geom, link.kind).ok().filter(|lay| lay.curves.len() == m && lay.lone.is_empty())?;
+        let open = |ends: [usize; 2]| (ends[0] != ends[1]).then_some(ends);
+        let held_ends: Vec<Option<[usize; 2]>> = curves
+            .iter()
+            .map(|c| match &self.curves.get(*c)?.kind {
+                CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } | CurveKind::Conic { a, b, .. } => open([*a, *b]),
+                CurveKind::Spline { pts, .. } => open([*pts.first()?, *pts.last()?]),
+                _ => None,
+            })
+            .collect();
+        let fresh_ends: Vec<Option<[usize; 2]>> = lay.curves.iter().map(|c| boundary_ends(c).and_then(open)).collect();
+        // The one other curve at each end of curve `k`.
+        let neighbours = |ends: &[Option<[usize; 2]>], k: usize| -> Option<[usize; 2]> {
+            let [a, b] = (*ends.get(k)?)?;
+            let next = |p: usize| {
+                let mut at = ends.iter().enumerate().filter(|(i, e)| *i != k && e.is_some_and(|e| e.contains(&p))).map(|(i, _)| i);
+                at.next().filter(|_| at.next().is_none())
+            };
+            Some([next(a)?, next(b)?])
+        };
+        // First the held curves only one free piece may be, and that piece no other; then, among the rest, those with
+        // the same known curves at both ends, which may tell the next ones apart.
+        let mut by_ends = false;
+        loop {
+            let fits = |i: usize, j: usize| {
+                if !by_ends {
+                    return true;
+                }
+                let (Some([a, b]), Some([x, y])) = (neighbours(&held_ends, i), neighbours(&fresh_ends, j)) else { return false };
+                let known = |k: usize| of_held.get(k).copied().flatten();
+                let (Some(a), Some(b)) = (known(a), known(b)) else { return false };
+                [a, b] == [x, y] || [a, b] == [y, x]
+            };
+            let free = |j: &usize| of_fresh.get(*j).is_some_and(Option::is_none);
+            let claims: Vec<(usize, usize)> = may
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| of_held.get(*i).is_some_and(Option::is_none))
+                .flat_map(|(i, may)| may.iter().copied().filter(free).map(move |j| (i, j)))
+                .filter(|(i, j)| fits(*i, *j))
+                .collect();
+            let (mut by_i, mut by_j) = (vec![0usize; n], vec![0usize; m]);
+            for (i, j) in &claims {
+                if let (Some(a), Some(b)) = (by_i.get_mut(*i), by_j.get_mut(*j)) {
+                    (*a, *b) = (*a + 1, *b + 1);
+                }
+            }
+            let sure: Vec<(usize, usize)> = claims.into_iter().filter(|(i, j)| by_i.get(*i) == Some(&1) && by_j.get(*j) == Some(&1)).collect();
+            if sure.is_empty() && by_ends {
+                break;
+            }
+            for (i, j) in sure {
+                if let (Some(a), Some(b)) = (of_held.get_mut(i), of_fresh.get_mut(j)) {
+                    (*a, *b) = (Some(j), Some(i));
+                }
+            }
+            by_ends = true;
+        }
+        let pairs = of_held.iter().enumerate().filter_map(|(i, j)| Some((i, (*j)?))).collect();
+        let unsure = may
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| of_held.get(*i).is_some_and(Option::is_none))
+            .map(|(held, may)| Unsure { held, fresh: may.into_iter().filter(|j| of_fresh.get(*j).is_some_and(Option::is_none)).collect() })
+            .filter(|u| !u.fresh.is_empty())
+            .collect();
+        Some(SidePairs { pairs, unsure })
     }
 
     /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
@@ -2794,7 +2995,9 @@ impl Sketch {
         };
         // Pieces that exact face names pair with others than the ones in the same place are not
         // the same entities read again: they are taken to their faces' curves by the rebuild.
-        let same = same && !(by_face && one_for_one);
+        // So are curves the faces across their edges pair.
+        let sided = one_for_one && self.link(id).is_some_and(|l| !l.curve_sides.is_empty());
+        let same = same && !(by_face && one_for_one) && !(sided && identities.iter().any(|(i, j)| i != j));
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
             l.lost = false;
         }
@@ -3059,7 +3262,7 @@ impl Sketch {
                     && (!(in_name_order && one_for_one) || curve_map.iter().enumerate().all(|(i, &j)| i == j))
                     // Pieces paired by their faces keep their faces: a nearest place that puts a curve on
                     // another face's piece (two faces that swapped by a small move) does not stand.
-                    && (!(by_face && one_for_one) || identities.iter().all(|&(i, j)| curve_map.get(i) == Some(&j)))
+                    && (!(by_face && one_for_one || sided) || identities.iter().all(|&(i, j)| curve_map.get(i) == Some(&j)))
                 {
                     for (pi, li) in points.iter().zip(mapping) {
                         if let (Some(p), Some(q)) = (self.points.get_mut(*pi), lay.pts.get(li)) {
