@@ -9817,3 +9817,71 @@ fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
 }
+
+/// A 40 x 20 x 4 plate with a longer block of 2 joined on it that is cut away again down to `G`
+/// above the plate's top (flush with it at 0), and a slot that starts at `P` from the front. A
+/// sketch (its y down) holds a point in the middle of the projected front face's top edge, and
+/// one on its right corner.
+fn flush_plate() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "G", "expression": "0 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 4, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 45, "width": 15, "height": 2, "corner": [0, 0, 4], "operation": "join", "targets": ["Plate"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 50, "width": 16, "height": 5, "corner": [-1, -1, "4 mm + G"], "operation": "cut", "targets": ["Plate"]}),
+    );
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [15, "P", 3], "operation": "cut", "targets": ["Plate"]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"body": "Plate", "face": [20, 0, 2]}]}));
+    assert_eq!(r["links"][0]["curves"].as_array().unwrap().len(), 4, "{r}");
+    let sk = s.doc.sketch(sketch).unwrap();
+    let top = sk.curves.iter().find(|c| c.kind.ends().is_some_and(|(a, b)| [a, b].iter().all(|p| (sk.points[*p].pos.y + 4.).abs() < 1e-9))).unwrap();
+    let corner = sk.points.iter().find(|p| p.pos.dist(cad_values::Vec2::new(40., -4.)) < 1e-9).unwrap();
+    let (top, corner) = (top.id.clone(), corner.id.clone());
+    let points = [[20, -3], [39, -3]].map(|at| run(&mut s, "sketch.point", json!({"point": at}))["point"].as_str().unwrap().to_string());
+    run(&mut s, "sketch.constraint.midpoint", json!({"point": points[0], "line": top}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": points[1], "b": corner}));
+    run(&mut s, "sketch.finish", json!({}));
+    (s, sketch)
+}
+
+/// The top edge of a projected face borders the plate's top and the cut's floor while they are one
+/// face. Once the cut is less deep only its floor is there: the projected line and what is held
+/// on it follow it up, and back down.
+#[test]
+fn a_projected_edge_follows_the_part_of_a_flush_face_it_borders() {
+    let (mut s, sketch) = flush_plate();
+    let loose = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        assert_eq!(sk.constraints.len(), 2);
+        assert!(s.model.result(sketch).and_then(|r| r.warning.clone()).is_none());
+        let mut at: Vec<_> = sk.points.iter().filter(|p| p.link.is_none() && p.id != "origin").map(|p| [p.pos.x, p.pos.y]).collect();
+        at.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        at
+    };
+    for gap in [0.5, 0., 1.25] {
+        run(&mut s, "parameters.change", json!({"name": "G", "expression": format!("{gap} mm")}));
+        let at = loose(&s);
+        assert_eq!(at.len(), 2, "{at:?}");
+        // Raised, the floor is the block's 45 long; the plate's own corner stays.
+        let middle = if gap > 0. { 22.5 } else { 20. };
+        assert!((at[0][0] - middle).abs() < 1e-7 && (at[0][1] + 4. + gap).abs() < 1e-7, "{gap}: {at:?}");
+        assert!((at[1][0] - 40.).abs() < 1e-7 && (at[1][1] + 4.).abs() < 1e-7, "{gap}: {at:?}");
+    }
+}
+
+/// A slot through the front face leaves its top edge in two: the point in the middle of the
+/// edge cannot go to either, so the sketch fails and says so.
+#[test]
+fn a_projected_edge_cut_in_two_fails_the_sketch_that_holds_its_middle() {
+    let (mut s, sketch) = flush_plate();
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "-1 mm"}));
+    let error = s.model.result(sketch).and_then(|r| r.error.clone());
+    assert!(error.as_ref().is_some_and(|e| e.to_string().contains("projected face of Plate")), "{error:?}");
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "10 mm"}));
+    assert!(s.model.result(sketch).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+}

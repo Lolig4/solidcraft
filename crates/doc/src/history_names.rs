@@ -62,6 +62,9 @@ pub(crate) struct FaceInfo {
     /// Whether the name follows exact history (`false`: worked out from geometry, or a piece
     /// numbered because the faces around it did not tell it apart).
     pub verified: bool,
+    /// Whether the face it is (a piece of) follows exact history though its own name may not:
+    /// `F2:top#1`, one of several pieces numbered by place, is exactly some piece of `F2:top`.
+    pub rooted: bool,
     /// The name a Split Face piece had before Split Face named its pieces (told apart by the
     /// faces around it, see [`split_pieces`]): a reference a design saved then holds finds this very
     /// face by it.
@@ -119,6 +122,19 @@ impl Names {
     pub fn verified(&self, index: usize) -> bool {
         self.info.get(index).is_some_and(|i| i.verified)
     }
+
+    /// The faces that face `index` is, without what tells its pieces apart ([`root_name`]): the
+    /// one it is named after, its other roles and the faces merged into it, each once. A cut's
+    /// floor flush with a face is one face with it until an edit moves one of them; these names
+    /// find either half then. Empty where one of them does not follow exact history.
+    pub(crate) fn roots(&self, index: usize) -> Vec<String> {
+        let (Some(name), Some(info)) = (self.faces.get(index), self.info.get(index)) else { return Vec::new() };
+        if !(info.verified || info.rooted) {
+            return Vec::new();
+        }
+        let roots: BTreeSet<String> = std::iter::once(name).chain(&info.synonyms).chain(&info.aliases).map(|n| root_name(n)).collect();
+        roots.into_iter().collect()
+    }
 }
 
 /// A face's name before pieces are told apart.
@@ -128,6 +144,8 @@ struct Named {
     aliases: Vec<String>,
     synonyms: Vec<String>,
     verified: bool,
+    /// See [`FaceInfo::rooted`]; holds as well wherever `verified` does.
+    rooted: bool,
     /// What it came from (`None`: not known): faces with one name but different origins (an
     /// extrude's two caps both above its sketch plane) are numbered in this order.
     origins: Option<Vec<FaceOrigin>>,
@@ -763,6 +781,7 @@ impl<'a> OperandNames<'a> {
                 aliases: info.aliases.clone(),
                 synonyms: info.synonyms.clone(),
                 verified: info.verified,
+                rooted: info.rooted,
                 origins: None,
                 ordinal: None,
                 edge: None,
@@ -780,6 +799,7 @@ impl<'a> OperandNames<'a> {
                     aliases: copied(&n.aliases),
                     synonyms: copied(&n.synonyms),
                     verified: n.verified,
+                    rooted: n.rooted,
                     origins: None,
                     ordinal: None,
                     edge: None,
@@ -1086,6 +1106,7 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
 /// whose name it takes stay its synonyms. `fid` is the feature that makes the face.
 fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     let verified = names.iter().all(|n| n.verified);
+    let rooted = names.iter().all(|n| n.verified || n.rooted);
     // One face's place along its definition; a face made of several has none.
     let ordinal = match names.as_slice() {
         [one] => one.ordinal,
@@ -1143,7 +1164,7 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, edge_former, parted, edge })
+    Some(Named { name, aliases, synonyms, verified, rooted, origins: None, ordinal, former, edge_former, parted, edge })
 }
 
 /// Whether `a` and `b` name rounds (or chamfers) one feature made.
@@ -1466,7 +1487,16 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
                     synonyms.push(other);
                 }
             }
-            FaceInfo { aliases: x.aliases, synonyms, bounds, verified, former: x.former, edge_former: x.edge_former, parted: x.parted }
+            FaceInfo {
+                aliases: x.aliases,
+                synonyms,
+                bounds,
+                verified,
+                rooted: x.verified || x.rooted,
+                former: x.former,
+                edge_former: x.edge_former,
+                parted: x.parted,
+            }
         })
         .collect();
     Names::new(names, info)
@@ -1488,6 +1518,13 @@ pub(crate) fn qualifies_neighbours(stem: &str, verified: bool, synonyms: &[Strin
         let (role, copy) = instance_suffix(s);
         copy == instance && role.strip_suffix(":sphere") == Some(feature)
     })
+}
+
+/// The face a piece name is a piece of, also where copies were made of the piece:
+/// `F2:top@F9.1` for `F2:top#[F4:side:l1]#2@F9.1#1`.
+pub(crate) fn root_name(name: &str) -> String {
+    let (core, instance) = instance_suffix(crate::naming::strip_piece(name));
+    if instance.is_empty() { core.to_string() } else { format!("{}{instance}", root_name(core)) }
 }
 
 /// Whether `stem` names a face by its index alone (`F7:face:12`, `Body1:face:3`).

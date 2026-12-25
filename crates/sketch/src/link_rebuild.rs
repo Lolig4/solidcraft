@@ -490,6 +490,61 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
         .collect()
 }
 
+/// Old layout point -> new layout point in `map`, for the corners between two curves whose edges
+/// are known (`identities`): the corner is where those two curves meet now, wherever an edit
+/// moved it and whatever lies where it was. When two lines no longer meet, as one of them goes on
+/// as another face's edge (a wall made taller by a second wall flush with it), it is the end
+/// of one that lies on the line of the other, when only one end does. Any other corner keeps its
+/// match by place, unless that is where a known corner is now.
+fn corner_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
+    let ends = |c: &LCurve| match *c {
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) if a != b => Some([a, b]),
+        _ => None,
+    };
+    let mut at: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (k, c) in cur.iter().enumerate() {
+        for p in ends(c).into_iter().flatten() {
+            at.entry(p).or_default().push(k);
+        }
+    }
+    let fresh = |k: usize| {
+        let c = lay.curves.get(identities.get(&k)?.0)?;
+        Some((ends(c)?, matches!(c, LCurve::Line(..))))
+    };
+    let corner = |one: usize, two: usize| -> Option<usize> {
+        let ((a, a_line), (b, b_line)) = (fresh(one)?, fresh(two)?);
+        let only = |v: Vec<usize>| if let [p] = v[..] { Some(p) } else { None };
+        let shared: Vec<usize> = a.into_iter().filter(|p| b.contains(p)).collect();
+        if !shared.is_empty() || !(a_line && b_line) {
+            return only(shared);
+        }
+        let on = |p: usize, line: [usize; 2]| {
+            let (Some(p), Some(u), Some(w)) = (lay.pts.get(p), lay.pts.get(line[0]), lay.pts.get(line[1])) else { return false };
+            (*w - *u).normalized().is_some_and(|dir| (*p - *u).cross(dir).abs() <= TOL * (1.0 + p.len().max(u.len())))
+        };
+        only(a.into_iter().filter(|p| on(*p, b)).chain(b.into_iter().filter(|p| on(*p, a))).collect())
+    };
+    let mut known: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut count: BTreeMap<usize, usize> = BTreeMap::new();
+    for (p, curves) in at {
+        if let [one, two] = curves[..]
+            && let Some(q) = corner(one, two)
+        {
+            known.insert(p, q);
+            *count.entry(q).or_default() += 1;
+        }
+    }
+    known.retain(|_, q| count.get(q) == Some(&1));
+    let taken: BTreeSet<usize> = known.values().copied().collect();
+    for (p, slot) in map.iter_mut().enumerate() {
+        if let Some(q) = known.get(&p) {
+            *slot = Some(*q);
+        } else if slot.is_some_and(|q| taken.contains(&q)) {
+            *slot = None;
+        }
+    }
+}
+
 /// Old layout point -> new layout point in `map`, for the ends and centres of the curves exact face
 /// names pair (`identities`, from [`face_curve_identities`]): a point is where its paired curves
 /// put it when all of them that run through it agree, and no other point goes there. Where the
@@ -625,6 +680,8 @@ impl Sketch {
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
                 if by_face {
                     face_points(&mut map, cur, lay, &identities);
+                } else if self.link(id).is_some_and(|l| !l.curve_sides.is_empty()) {
+                    corner_points(&mut map, cur, lay, &identities);
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
                 // Past the work bound no point was matched, and no circle is either.

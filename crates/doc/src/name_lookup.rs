@@ -105,6 +105,16 @@ impl BodyEdges {
             && self.edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     }
 
+    /// The faces edge `i` separates `face` from ([`Names::roots`] of the one across it); empty for a
+    /// seam, an edge of other faces, and where that face does not follow exact history.
+    pub(crate) fn across(&self, i: usize, face: usize) -> Vec<String> {
+        match self.edge_faces.get(i).map(Vec::as_slice) {
+            Some(&[a, b]) if a != b && a == face => self.faces.roots(b),
+            Some(&[a, b]) if a != b && b == face => self.faces.roots(a),
+            _ => Vec::new(),
+        }
+    }
+
     /// What the stored edge name `name` matches: the edge with that name; else the one edge
     /// between the faces it names (followed through splits and merges of those faces); else the
     /// pieces of it. `None` when nothing does.

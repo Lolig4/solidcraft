@@ -825,6 +825,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         edge_name: None,
         vertex_name: None,
         curve_edges: Vec::new(),
+        curve_sides: Vec::new(),
         profile_boundary: Vec::new(),
         auto_face: false,
         lost: false,
@@ -2977,4 +2978,141 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     areas.sort_by(f64::total_cmp);
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
+}
+
+/// A closed outline through `pts`, its lines named by `(edge name, faces across)`.
+fn outline_of(pts: &[[f64; 2]], edges: &[(&str, &[&str])]) -> (Vec<LinkGeom>, Vec<String>, Vec<Vec<String>>) {
+    let at = |k: usize| Vec2::new(pts[k % pts.len()][0], pts[k % pts.len()][1]);
+    (
+        (0..pts.len()).map(|k| LinkGeom::Line(at(k), at(k + 1))).collect(),
+        edges.iter().map(|(name, _)| name.to_string()).collect(),
+        edges.iter().map(|(_, across)| across.iter().map(|f| f.to_string()).collect()).collect(),
+    )
+}
+
+/// A wall 10 wide and 4 high: its floor and top edges border pieces of faces numbered by place,
+/// so they have no name of their own, and the top face is a cut's floor flush with another face.
+fn wall() -> (Sketch, String) {
+    let (geom, names, sides) = outline_of(
+        &[[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [0.0, 4.0]],
+        &[("", &["F1:start"]), ("F1:side:r|F1:side:w", &["F1:side:r"]), ("", &["F1:top", "F9:bottom"]), ("F1:side:l|F1:side:w", &["F1:side:l"])],
+    );
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_sources(&link, &geom, &names, &sides);
+    (sk, link)
+}
+
+fn curve_ids(sk: &Sketch, link: &str) -> Vec<String> {
+    sk.link_curves(link).iter().map(|c| sk.curves[*c].id.clone()).collect()
+}
+
+/// The ends of the curve with this id, lowest first.
+fn ends_of(sk: &Sketch, id: &str) -> [Vec2; 2] {
+    let CurveKind::Line { a, b } = sk.curves.iter().find(|c| c.id == id).unwrap().kind else { panic!("a line") };
+    let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+    if (a.x, a.y) <= (b.x, b.y) { [a, b] } else { [b, a] }
+}
+
+#[test]
+fn an_edge_without_a_name_is_found_by_the_faces_across_it() {
+    // The cut goes less deep: its floor parts from the face it was flush with and is the wall's
+    // top alone, and a second wall flush with the right side goes on above it.
+    let taller = outline_of(
+        &[[10.0, 4.0], [10.0, 4.5], [0.0, 4.5], [0.0, 0.0], [10.0, 0.0]],
+        &[
+            ("F1:side:w|F5:side:r", &[]),
+            ("F1:side:w|F9:bottom", &["F9:bottom"]),
+            ("F1:side:l|F1:side:w", &["F1:side:l"]),
+            ("", &["F1:start"]),
+            ("F1:side:r|F1:side:w", &["F1:side:r"]),
+        ],
+    );
+    let (mut sk, link) = wall();
+    let ids = curve_ids(&sk, &link);
+    let top = sk.curves.iter().position(|c| c.id == ids[2]).unwrap();
+    let middle = sk.add_point(Vec2::new(5.0, 4.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Midpoint { p: middle, l: top }, None).unwrap();
+    let corner = sk.link_points(&link).into_iter().find(|p| sk.points[*p].pos.dist(Vec2::new(10.0, 4.0)) < 1e-9).unwrap();
+    let tied = sk.add_point(Vec2::new(10.0, 4.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: tied, q: corner }, None).unwrap();
+    let (middle, tied) = (sk.points[middle].id.clone(), sk.points[tied].id.clone());
+
+    let update = sk.update_link_sided(&link, &taller.0, &taller.1, &taller.2, &[]).unwrap();
+    assert!(update.rebuilt && update.dropped.is_empty(), "{update:?}");
+    assert_eq!(ends_of(&sk, &ids[2]), [Vec2::new(0.0, 4.5), Vec2::new(10.0, 4.5)]);
+    assert_eq!(ends_of(&sk, &ids[0]), [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)]);
+    assert_eq!(ends_of(&sk, &ids[1]), [Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0)]);
+    assert_eq!(sk.link(&link).unwrap().curve_sides.len(), 5);
+    assert!(solve(&mut sk).ok());
+    let at = |id: &str| sk.points[sk.point_index(id).unwrap()].pos;
+    assert!(at(&middle).dist(Vec2::new(5.0, 4.5)) < 1e-7, "{:?}", at(&middle));
+    // The corner is where the top meets the right side's line, not the end the side has left.
+    assert!(at(&tied).dist(Vec2::new(10.0, 4.5)) < 1e-7, "{:?}", at(&tied));
+}
+
+#[test]
+fn an_edge_that_may_be_several_now_is_refused_where_the_sketch_holds_it() {
+    // A notch parts the top into two pieces, lower than it was.
+    let notched = outline_of(
+        &[[0.0, 0.0], [10.0, 0.0], [10.0, 3.0], [6.0, 3.0], [6.0, 2.0], [4.0, 2.0], [4.0, 3.0], [0.0, 3.0]],
+        &[
+            ("", &["F1:start"]),
+            ("F1:side:r|F1:side:w", &["F1:side:r"]),
+            ("", &["F1:top"]),
+            ("F1:side:w|F7:side:a", &["F7:side:a"]),
+            ("F1:side:w|F7:bottom", &["F7:bottom"]),
+            ("F1:side:w|F7:side:b", &["F7:side:b"]),
+            ("", &["F1:top"]),
+            ("F1:side:l|F1:side:w", &["F1:side:l"]),
+        ],
+    );
+    let (free, link) = wall();
+    let ids = curve_ids(&free, &link);
+    let mut loose = free.clone();
+    assert!(loose.update_link_sided(&link, &notched.0, &notched.1, &notched.2, &[]).is_ok());
+    assert_eq!(ends_of(&loose, &ids[0]), [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)]);
+
+    let mut held = free;
+    let top = held.curves.iter().position(|c| c.id == ids[2]).unwrap();
+    let p = held.add_point(Vec2::new(5.0, 4.0), None).unwrap();
+    held.add_constraint(ConstraintKind::Midpoint { p, l: top }, None).unwrap();
+    let before = held.clone();
+    let refused = held.update_link_sided(&link, &notched.0, &notched.1, &notched.2, &[]);
+    assert!(matches!(&refused, Err(SketchError::AmbiguousEdge { curve, name }) if *curve == ids[2] && name == "F1:top"), "{refused:?}");
+    assert_eq!((held.points, held.curves, held.constraints.len()), (before.points, before.curves, before.constraints.len()));
+}
+
+#[test]
+fn two_edges_of_one_pair_of_faces_are_told_apart_by_their_neighbours() {
+    // The notch is there already; it moves and the reading starts elsewhere, the two top pieces
+    // changing places in the order read.
+    let shape = |x: f64, top: f64| {
+        outline_of(
+            &[[0.0, 0.0], [10.0, 0.0], [10.0, top], [x + 2.0, top], [x + 2.0, 1.0], [x, 1.0], [x, top], [0.0, top]],
+            &[
+                ("", &["F1:start"]),
+                ("F1:side:r|F1:side:w", &["F1:side:r"]),
+                ("", &["F1:top"]),
+                ("F1:side:w|F7:side:a", &["F7:side:a"]),
+                ("F1:side:w|F7:bottom", &["F7:bottom"]),
+                ("F1:side:w|F7:side:b", &["F7:side:b"]),
+                ("", &["F1:top"]),
+                ("F1:side:l|F1:side:w", &["F1:side:l"]),
+            ],
+        )
+    };
+    let (geom, names, sides) = shape(1.0, 4.0);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_sources(&link, &geom, &names, &sides);
+    let ids = curve_ids(&sk, &link);
+    let (mut geom, mut names, mut sides) = shape(7.0, 6.0);
+    geom.rotate_left(5);
+    names.rotate_left(5);
+    sides.rotate_left(5);
+    let update = sk.update_link_sided(&link, &geom, &names, &sides, &[]).unwrap();
+    assert!(!update.rebuilt);
+    assert_eq!(ends_of(&sk, &ids[2]), [Vec2::new(9.0, 6.0), Vec2::new(10.0, 6.0)]);
+    assert_eq!(ends_of(&sk, &ids[6]), [Vec2::new(0.0, 6.0), Vec2::new(7.0, 6.0)]);
 }

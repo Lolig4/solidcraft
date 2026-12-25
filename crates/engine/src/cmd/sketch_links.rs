@@ -904,9 +904,10 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         // Deleted members were edges of the old source.
         l.omit_edges.clear();
         l.curve_edges.clear();
+        l.curve_sides.clear();
     }
     sk.set_link_wires(&link, &wires)?;
-    let update = sk.relink(&link, &geom, &new.curve_edges)?;
+    let update = sk.relink(&link, &geom, &new.curve_edges, &new.curve_sides)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;

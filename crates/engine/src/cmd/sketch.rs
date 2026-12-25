@@ -7201,14 +7201,21 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names
         // stand one for one for its curves: the curves going take theirs with them (below).
-        let edge_names: Vec<(String, std::collections::BTreeMap<String, String>)> = sk
+        type SourceEdge = (String, Vec<String>);
+        let edge_names: Vec<(String, std::collections::BTreeMap<String, SourceEdge>)> = sk
             .links
             .iter()
             .filter(|l| kept.contains(&l.id))
             .filter_map(|l| {
                 let held = sk.link_curves(&l.id);
                 (!held.is_empty() && held.len() == l.curve_edges.len()).then(|| {
-                    let names = held.iter().zip(&l.curve_edges).filter_map(|(c, name)| Some((sk.curves.get(*c)?.id.clone(), name.clone()))).collect();
+                    let sides = |k: usize| l.curve_sides.get(k).cloned().unwrap_or_default();
+                    let names = held
+                        .iter()
+                        .zip(&l.curve_edges)
+                        .enumerate()
+                        .filter_map(|(k, (c, name))| Some((sk.curves.get(*c)?.id.clone(), (name.clone(), sides(k)))))
+                        .collect();
                     (l.id.clone(), names)
                 })
             })
@@ -7240,10 +7247,13 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         // delete finds its curves by them, and an update matches the fresh edges to them
         // (`update_link_named_pieces`). A curve without a recorded name leaves none.
         for (id, names) in &edge_names {
-            let rest: Option<Vec<String>> =
+            let rest: Option<Vec<SourceEdge>> =
                 sk.link_curves(id).iter().map(|c| sk.curves.get(*c).and_then(|curve| names.get(&curve.id).cloned())).collect();
             if let Some(link) = sk.links.iter_mut().find(|l| l.id == *id) {
-                link.curve_edges = rest.unwrap_or_default();
+                (link.curve_edges, link.curve_sides) = rest.unwrap_or_default().into_iter().unzip();
+                if link.curve_sides.iter().all(Vec::is_empty) {
+                    link.curve_sides.clear();
+                }
             }
         }
         // Part of a link deleted that its source edges cannot leave out: the rest is broken off

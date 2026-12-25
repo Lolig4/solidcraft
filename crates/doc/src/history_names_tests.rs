@@ -1135,3 +1135,24 @@ mod one_pass_lineage {
         assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
     }
 }
+
+#[test]
+fn a_piece_numbered_by_place_still_says_which_face_it_is_a_piece_of() {
+    assert_eq!(root_name("F2:top#[F4:side:l1]#2"), "F2:top");
+    assert_eq!(root_name("F2:top#[F4:side:l1]#2@F9.1#1"), "F2:top@F9.1");
+    assert_eq!(root_name("F2:top#1@F9.1@F10.2"), "F2:top@F9.1@F10.2");
+    for n in ["", "#", "#1", "@", "@F1.1", "a#[b", "#[]@F1.1"] {
+        let _ = root_name(n);
+    }
+    // Two pieces nothing tells apart, one of them flush with a cut's floor.
+    let mut faces = named(&["F1:top", "F1:top", "F3:side"]);
+    faces[1].aliases.push("F4:bottom#[F3:side]".into());
+    faces.push(Named { name: "F5:face:7".into(), ..Named::default() });
+    let names = qualify(faces, &[]);
+    assert!(names.faces[0].starts_with("F1:top#") && !names.verified(0));
+    assert_eq!(names.roots(0), ["F1:top"]);
+    assert_eq!(names.roots(1), ["F1:top", "F4:bottom"]);
+    assert_eq!(names.roots(2), ["F3:side"]);
+    assert!(names.roots(3).is_empty(), "a face worked out from geometry is no exact face");
+    assert!(names.roots(9).is_empty());
+}

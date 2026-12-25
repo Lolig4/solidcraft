@@ -1357,7 +1357,7 @@ fn add_link_unless_present(
             }
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
-        sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
+        sk.set_link_curve_sources(&link, &r.geom, &r.edge_names, &r.edge_sides);
         sk.set_link_wire_curves(&link, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.face_name = new.face_name;
@@ -1431,7 +1431,7 @@ fn add_link_unless_present(
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
-    sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
+    sk.set_link_curve_sources(&link, &r.geom, &r.edge_names, &r.edge_sides);
     // The wires' exact curves, as a refresh of the link gives them (an included edge's record
     // curve): a link made now is the one its sketch would resolve.
     sk.set_link_wire_curves(&link, &r.exact)?;
@@ -2299,7 +2299,7 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
         let resolved =
             solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None, false)?;
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
-        sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
+        sk.set_link_curve_sources(&link, &resolved.geom, &resolved.edge_names, &resolved.edge_sides);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
             entry.face_name = names.get(index).cloned();
         }
@@ -2330,7 +2330,7 @@ pub(super) fn auto_project_face(s: &mut Session, id: u64, _at: Vec3) -> Result<O
     let resolved = solidcraft_doc::project::resolve_anchored_face(&doc, &state, &plane, LinkKind::Project, &anchor)?;
     let mut sk = sketch_store::read(&doc, id)?.clone();
     let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
-    sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
+    sk.set_link_curve_sources(&link, &resolved.geom, &resolved.edge_names, &resolved.edge_sides);
     if let Some(link) = sk.links.iter_mut().find(|entry| entry.id == link) {
         link.face_name = Some(anchor.target.name.clone());
         link.auto_face = true;

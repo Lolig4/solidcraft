@@ -384,8 +384,9 @@ fn has_legacy_names(doc: &Document) -> bool {
         let encoded = match &f.kind {
             FeatureKind::Import { .. } => return false,
             FeatureKind::Sketch { plane, sketch } => {
-                if sketch.links.iter().any(|link| link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).any(marked))
-                    || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
+                if sketch.links.iter().any(|link| {
+                    link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).chain(link.curve_sides.iter().flatten()).any(marked)
+                }) || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
                 {
                     return true;
                 }
@@ -594,11 +595,15 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A face's former names follow (only then, so other records read as before).
+        // A face's former names follow (only then, so other records read as before), then whether
+        // a name that is not exact is of an exactly known face (only where it is).
         let info: Vec<Json> = names
             .info
             .iter()
             .map(|i| match (&i.former, &i.edge_former) {
+                (former, edge_former) if i.rooted && !i.verified => {
+                    json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former, true])
+                }
                 (former, Some(edge_former)) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former]),
                 (Some(former), None) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
                 (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
@@ -1226,7 +1231,8 @@ impl PendingChecks {
 }
 
 /// A face's [`FaceInfo`] as the model cache keeps it: its aliases, bounds, whether exact, its
-/// synonyms and, for a Split Face piece, the name it had before (absent in records without one).
+/// synonyms, for a Split Face piece the name it had before, and whether the face it is a piece of
+/// is exact (the last two absent in records without them).
 #[derive(serde::Deserialize)]
 struct SavedFaceInfo(
     Vec<String>,
@@ -1235,6 +1241,7 @@ struct SavedFaceInfo(
     Vec<String>,
     #[serde(default)] Option<String>,
     #[serde(default)] Option<String>,
+    #[serde(default)] bool,
 );
 
 /// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
@@ -1295,11 +1302,12 @@ impl SavedModel {
             }
             let mut info: Vec<FaceInfo> = info
                 .into_iter()
-                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
+                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former, rooted)| FaceInfo {
                     aliases,
                     synonyms,
                     bounds,
                     verified,
+                    rooted: verified || rooted,
                     former,
                     edge_former,
                     ..FaceInfo::default()
