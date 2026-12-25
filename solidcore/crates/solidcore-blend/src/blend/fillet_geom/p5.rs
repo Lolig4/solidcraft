@@ -2006,7 +2006,7 @@ impl FilletBrep {
             self.set_uv(mate, trim)?;
             self.geom_mut(g2)?.add_side_fillet_edgeuse(mate);
         } else if g2.is_none() {
-            self.rolled_piece_side_curve(k, mate, g1, start_fv, end_fv, resolve)?;
+            self.rolled_piece_side_curve(k, e, mate, g1, [start_fv, end_fv], resolve)?;
         }
 
         Ok(())
@@ -2020,13 +2020,17 @@ impl FilletBrep {
     /// only where their sections are built alike: beside a round kept as its definition (its
     /// section an arc in one rational span), a round built exactly (an arc in two) puts the
     /// line's points up to 0.15 mm from the edge's at the same parameter, though both lie on the
-    /// same arc, and the face is cut where the trim runs (its mesh left the face out). So the
+    /// same arc, and the face is cut where the trim runs (its mesh left the face out). Two rounds
+    /// whose edges meet at a slight bend share a section that is square to one of them only: on
+    /// the other it leans by the bend, a wave in its parameters and no line, though its ends are
+    /// so close to one section that [`super::p4::create_uv_curve`] joins them as one. So the
     /// line is evaluated on the round at [`SLIP_SAMPLES`] parameters inside the edge's interval:
-    /// one farther than the drop's own tolerance (`50 tol`, as [`super::p4::create_uv_curve`]
-    /// drops the ends) from the edge's point shows the line slipping along the section, and the
-    /// trim is then the edge lifted onto the round at its own parameters ([`lifted_trim`], as for
-    /// a section running across a round, #23151), proved within `tol`, else within `50 tol`. A
-    /// line that does not slip at any of them is kept, as before, and so is one no lifted trim
+    /// one farther than the round's tolerance `tol` from the edge's point shows the line off the
+    /// section, and the trim is then the edge lifted onto the round at its own parameters
+    /// ([`lifted_trim`], as for a section running across a round, #23151), proved within `tol`,
+    /// else within half the line's slip, or within `50 tol` (the drop's own tolerance of the
+    /// ends) for a slip past that. A line
+    /// that is on the section at all of them is kept, as before, and so is one no lifted trim
     /// is proved for (a point of the section with no foot on the round: never refused here).
     /// Bounded: the samples and [`lifted_trim`]'s own bound.
     ///
@@ -2052,21 +2056,23 @@ impl FilletBrep {
             .ok_or_else(|| broken_link(OP_CROSS, SECTION_NO_CURVE))?;
         let reach = 50.0 * tol;
         let ivl = section.natural_interval();
-        let mut slips = false;
+        let mut slip = 0.0_f64;
         for i in 1..SLIP_SAMPLES {
             let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(i) / f64::from(SLIP_SAMPLES));
             let uv = line.evaluate_point(k, t)?;
             let on_round = surface2.evaluate_point(k, Point2::new(uv.x, uv.y))?;
-            // (NaN compares false: a point that does not evaluate is not a slip shown)
-            if on_round.distance(section.evaluate_point(k, t)?) > reach {
-                slips = true;
-                break;
-            }
+            // (`max` drops a NaN: a point that does not evaluate is not a slip shown)
+            slip = slip.max(on_round.distance(section.evaluate_point(k, t)?));
         }
-        if !slips {
+        if slip <= tol {
             return Ok(line);
         }
-        for within in [tol, reach] {
+        // a trim proved no better than half the line's own slip is no gain over the line
+        let second = if slip > reach { reach } else { 0.5 * slip };
+        for within in [tol, second] {
+            if within < tol {
+                continue;
+            }
             if let Some(lifted) = lifted_trim(k, surface2, &section, within)? {
                 return Ok(lifted);
             }
@@ -2085,14 +2091,15 @@ impl FilletBrep {
     /// onto, so its surface is parametrised differently: its face then caps the section
     /// with iso lines of its own domain instead of using the shared edge, and that cap
     /// can run along the domain boundary away from the section (#20757). The section is
-    /// dropped onto the rolled piece's surface as the step above drops it onto `g2`'s.
+    /// dropped onto the rolled piece's surface as the step above drops it onto `g2`'s, and
+    /// held to the section the same way ([`Self::section_trim_on_other_round`]).
     fn rolled_piece_side_curve<'solver>(
         &mut self,
         k: &Kernel,
+        e: EdgeId,
         mate: EdgeuseId,
         g1: Option<FilletGeomId>,
-        start_fv: VertexId,
-        end_fv: VertexId,
+        [start_fv, end_fv]: [VertexId; 2],
         resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
     ) -> Result<()> {
         let rolled = self.geoms().iter().enumerate().find_map(|(i, g)| {
@@ -2123,7 +2130,11 @@ impl FilletBrep {
         let tol = resolve(solver)?.approx_tol_3d;
         let uv =
             super::p4::create_uv_curve(k, self, start_fv, end_fv, false, &surface, 50.0 * tol)?;
-        self.set_uv(mate, uv.uv_curve1)
+        let trim = uv
+            .uv_curve1
+            .map(|line| self.section_trim_on_other_round(k, e, &surface, line, tol))
+            .transpose()?;
+        self.set_uv(mate, trim)
     }
 
     /// `SmFilletEdge::CalcFilletIntSideFace(crContext, pCorner)`: the side curve of
