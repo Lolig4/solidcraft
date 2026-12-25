@@ -1,0 +1,1 @@
+sketch: a value edit that leaves freedom moves as little of the drawing as it can, instead of turning it (least squares)
