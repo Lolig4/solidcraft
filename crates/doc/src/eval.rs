@@ -43449,8 +43449,10 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
 /// What Delete Face leaves of `mb` once the faces at `at` go, with every face on the same surface
 /// joined to them: the gap healed (by deleting more faces where the picked ones alone do not heal
 /// and `grow` allows it) or, without `heal`, left open. With the faces it deleted beyond the pick,
-/// when it grew any. `before`: per face of `mb`, the feature that made it and the body before it
-/// ([`kernel::knowing_earlier_bodies`]), so a later feature in the way can be undone and done again.
+/// when it grew any. Where nothing closes the gap of the whole surface, and the picked faces are
+/// pieces of a flat face the body has in several, those pieces go into the ones not picked
+/// ([`kernel::join_face_pieces`]): the shape stays. `before`: per face of `mb`, the feature that
+/// made it and the body before it ([`kernel::knowing_earlier_bodies`]), so a later feature in the way can be undone and done again.
 fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Vec<Option<(usize, Body)>>) -> Result<(Body, Option<GrownFaces>)> {
     let mut picked: Vec<usize> = Vec::new();
     for p in at {
@@ -43462,16 +43464,26 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
     let all = kernel::with_same_surface(&mb.body, &picked);
     let took: Vec<usize> = all.iter().copied().filter(|fi| !picked.contains(fi)).collect();
     let named = |e| name_faces_taken_along(e, &took);
-    Ok(match (heal, grow) {
-        (true, true) => {
-            let grown = kernel::knowing_earlier_bodies(before, || kernel::delete_faces_grown(&mb.body, &all)).map_err(named)?;
+    let healed = match (heal, grow) {
+        (true, true) => kernel::knowing_earlier_bodies(before, || kernel::delete_faces_grown(&mb.body, &all)).map(|grown| {
             let beyond =
                 grown.growth.filter(|_| !grown.added.is_empty()).map(|growth| GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
             (grown.body, beyond)
-        }
-        (true, false) => (kernel::knowing_earlier_bodies(before, || kernel::delete_faces(&mb.body, &all)).map_err(named)?, None),
-        (false, _) => (kernel::remove_faces(&mb.body, &all).map_err(named)?, None),
-    })
+        }),
+        (true, false) => kernel::knowing_earlier_bodies(before, || kernel::delete_faces(&mb.body, &all)).map(|body| (body, None)),
+        (false, _) => return Ok((kernel::remove_faces(&mb.body, &all).map_err(named)?, None)),
+    };
+    let refused = match healed {
+        Ok(healed) => return Ok(healed),
+        Err(e) => e,
+    };
+    if !took.is_empty()
+        && matches!(refused, kernel::KernelError::Invalid(_))
+        && let Some(joined) = kernel::join_face_pieces(&mb.body, &picked)?
+    {
+        return Ok((joined, None));
+    }
+    Err(named(refused).into())
 }
 
 /// `copy`, a moved copy of `source` (instance `instance` of a pattern or mirror): its faces are
@@ -45109,6 +45121,31 @@ pub fn world_body_paths(doc: &Document, st: &ModelState) -> Vec<Vec<u64>> {
         out.extend((0..owned.get(&comp).copied().unwrap_or(0)).map(|_| path.clone()));
     }
     out
+}
+
+#[cfg(test)]
+mod deleted_piece_tests {
+    use super::*;
+
+    /// A block whose side y = 0 is in two pieces a hair apart, the one at x = 30 beside a round
+    /// notch: Delete Face of a piece takes the whole side, which does not heal, so the piece goes
+    /// into the other and the shape stays. The whole side picked stays refused.
+    #[test]
+    fn delete_face_joins_a_piece_of_a_split_side_beside_a_cylinder() {
+        let left = kernel::box_solid(Vec3::ZERO, Vec3::new(12.0, 16.0, 9.0)).unwrap();
+        let right = kernel::box_solid(Vec3::new(12.0, 3e-7, 0.0), Vec3::new(30.0, 16.0, 9.0)).unwrap();
+        let block = kernel::boolean(&left, &right, kernel::BoolOp::Union).unwrap().unwrap();
+        let notch = kernel::cylinder(Vec3::new(30.0, 0.0, -1.0), Vec3::Z, 5.0, 11.0).unwrap();
+        let body = ModelBody::new("Block".into(), kernel::boolean(&block, &notch, kernel::BoolOp::Cut).unwrap().unwrap(), 1);
+        let (a, b) = (Vec3::new(6.0, 0.0, 4.5), Vec3::new(18.0, 0.0, 4.5));
+        let volume = |b: &Body| b.volume_at(1e-8).unwrap();
+        for pick in [a, b] {
+            let (joined, grown) = deleted_faces(&body, &[pick], true, false, Vec::new()).unwrap();
+            assert_eq!(joined.face_count() + 1, body.body.face_count(), "{pick}");
+            assert!((volume(&joined) - volume(&body.body)).abs() < 1e-3 && grown.is_none(), "{pick}");
+        }
+        assert!(deleted_faces(&body, &[a, b], true, false, Vec::new()).is_err());
+    }
 }
 
 #[cfg(test)]

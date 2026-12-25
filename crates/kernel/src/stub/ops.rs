@@ -936,6 +936,15 @@ pub fn delete_faces(_body: &Body, _faces: &[usize]) -> Result<Body> {
     refused("delete faces")
 }
 
+/// The faces `faces`, pieces of flat faces that are each split into several, joined to the pieces
+/// that stay.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn join_face_pieces(_body: &Body, _faces: &[usize]) -> Result<Option<Body>> {
+    refused("join face pieces")
+}
+
 /// Run `run` (a [`delete_faces`] or a grown Delete Face) knowing the bodies before earlier
 /// features: the stub build has no kernel to undo a later round with them, so it runs `run` as it
 /// is, and the deletes in it refuse.

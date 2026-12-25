@@ -25,6 +25,9 @@
 //! cylinder does: its corners slide round it to where the planes across the gap meet it, and
 //! where it closes along one of those planes it meets it in that plane's section of it, an exact
 //! conic ([`cone`]).
+//!
+//! Where nothing closes the gap and the deleted face is the end wall of a blind trough, the trough
+//! is closed ([`trough`]).
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -42,6 +45,8 @@ use crate::{KernelError, Result, guard};
 
 mod cone;
 mod later_round;
+pub(crate) mod pieces;
+mod trough;
 use cone::Cone;
 
 fn fail(m: impl Into<String>) -> KernelError {
@@ -780,11 +785,55 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
         healed => return healed,
     };
     // Only a refusal asks, so no selection healed above changes.
-    heal_rebounding(body, faces)?.ok_or(refused)
+    match heal_rebounding(body, faces)? {
+        Some(healed) => Ok(healed),
+        None => close_trough(body, faces, refused),
+    }
 }
 
-/// [`delete_faces`] without [`heal_rebounding`], which [`delete_faces_grown`] asks only after
-/// its larger selections, so none of those that heal changes.
+/// The blind trough closed whose end wall `faces` are ([`trough::heal`]), else `refused`, the
+/// refusal of every other heal: only that asks for it, so no other result changes.
+fn close_trough(body: &Body, faces: &[usize], refused: KernelError) -> Result<Body> {
+    if matches!(refused, KernelError::Internal(_)) || stopped() {
+        return Err(refused);
+    }
+    match guard("delete face", || trough::heal(body, faces)) {
+        Ok(Some(healed)) => Ok(healed.inherit_split_lines(&[body])),
+        Err(e) if stopped() => Err(e),
+        Ok(None) | Err(_) => Err(refused),
+    }
+}
+
+/// The body with the faces `faces`, pieces of flat faces that are each split into several, joined
+/// to the pieces of the same faces that stay: the same shape without the edges between them.
+/// `None` where they are not that ([`rejoin_split_pieces`]).
+///
+/// Pieces the shared join does not take ([`pieces::join`]) are joined by the heal of the picked
+/// pieces alone, which moves the corners between them onto the pieces that stay. It counts only
+/// where it leaves the shape alone ([`pieces::shape_stays`]).
+///
+/// # Errors
+/// The stop, where one cut the join short.
+pub fn join_face_pieces(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    body.require_brep("Delete Face")?;
+    let rec = crate::native::brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    if del.is_empty() || del.iter().any(|f| *f >= rec.faces.len()) {
+        return Ok(None);
+    }
+    let Some(split) = pieces::of_faces(&rec, &del, body.size().max(1e-9)) else { return Ok(None) };
+    if let Some(joined) = pieces::join(body, &rec, &split)? {
+        return Ok(Some(joined));
+    }
+    match guard("delete face", || heal_selection_with(body, faces, false)) {
+        Ok(healed) if pieces::shape_stays(body, &rec, &split, &del, &healed)? => Ok(Some(healed.inherit_split_lines(&[body]))),
+        Err(e) if stopped() => Err(e),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
+/// [`delete_faces`] without [`heal_rebounding`] and [`close_trough`], which [`delete_faces_grown`] ask only
+/// after its larger selections, so none of those that heal changes.
 fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
     let refused = match heal_selection(body, faces) {
@@ -835,7 +884,8 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// selection heals. The plain pick always runs first and its result is the answer, so no
 /// selection that heals on its own changes; if no rule heals, the plain refusal stands. A larger
 /// selection heals only by the heals main had: where only the cone run on or the flat cap closes
-/// it, it does not count, so a pick never grows into a result those alone make.
+/// it, it does not count, so a pick never grows into a result those alone make. A blind trough
+/// closes last ([`close_trough`]), where no rule heals.
 /// A cone that the plain heal ran on past a hole's floor is trimmed there as in [`delete_faces`].
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces_plain(body, faces) {
@@ -879,7 +929,7 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     }
     match heal_rebounding(body, faces)? {
         Some(body) => Ok(Grown { body, added: Vec::new(), growth: None }),
-        None => Err(refused),
+        None => close_trough(body, faces, refused).map(|body| Grown { body, added: Vec::new(), growth: None }),
     }
 }
 
@@ -3564,6 +3614,108 @@ mod tests {
             assert_eq!(healed.face_count(), 7);
             assert!((volume(&healed) - 16000.0).abs() < 1e-6);
         }
+    }
+
+    /// A 50 x 30 x 12 block with a trough sunk into its top from x = 14 to x = 27, `tool` its
+    /// section, and a post standing on the top from x = 27 on, `post` wide in y.
+    fn trough_to_a_post(tool: &crate::Body, post: (f64, f64)) -> crate::Body {
+        let block = box_solid(Vec3::ZERO, Vec3::new(50.0, 30.0, 12.0)).unwrap();
+        let span = box_solid(Vec3::new(14.0, -50.0, -50.0), Vec3::new(27.0, 80.0, 90.0)).unwrap();
+        let tool = boolean(tool, &span, BoolOp::Intersect).unwrap().unwrap();
+        let sunk = boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap();
+        let post = box_solid(Vec3::new(27.0, post.0, 12.0), Vec3::new(35.0, post.1, 21.0)).unwrap();
+        boolean(&sunk, &post, BoolOp::Union).unwrap().unwrap()
+    }
+
+    /// A trough of radius 24, 3 deep at its middle, y = 15.
+    fn round_tool() -> crate::Body {
+        cylinder(Vec3::new(0.0, 15.0, 33.0), Vec3::X, 24.0, 50.0).unwrap()
+    }
+
+    fn end_wall(b: &crate::Body) -> usize {
+        let [end] = faces_where(b, |p| (p.x - 14.0).abs() < 1e-6)[..] else { panic!("one end wall") };
+        end
+    }
+
+    /// The end wall of a blind trough whose far end is the foot of a post standing on the opening:
+    /// the trough goes, the top runs on over it, the post keeps what is above the top. With a post
+    /// narrower than the trough, wider, and as wide as the block; round and flat sections.
+    #[test]
+    fn a_blind_trough_ending_at_a_post_closes() {
+        let flat = box_solid(Vec3::new(0.0, 9.0, 8.0), Vec3::new(50.0, 20.0, 40.0)).unwrap();
+        for tool in [round_tool(), flat] {
+            for (post, faces) in [((11.0, 18.0), 11), ((1.0, 28.0), 11), ((0.0, 30.0), 10)] {
+                let sunk = trough_to_a_post(&tool, post);
+                let healed = delete_faces(&sunk, &[end_wall(&sunk)]).unwrap();
+                let whole = 50.0 * 30.0 * 12.0 + 8.0 * 9.0 * (post.1 - post.0);
+                assert!((healed.volume_at(1e-8).unwrap() - whole).abs() < 1e-6, "{post:?}: {:?}", healed.volume_at(1e-8));
+                assert!(faces_where(&healed, |p| p.z < 12.0 - 1e-3 && p.z > 1e-3).is_empty(), "{post:?}");
+                assert_eq!(healed.face_count(), faces, "{post:?}");
+                let grown = super::delete_faces_grown(&sunk, &[end_wall(&sunk)]).unwrap();
+                assert!((grown.body.volume_at(1e-8).unwrap() - whole).abs() < 1e-6 && grown.added.is_empty(), "{post:?}");
+            }
+        }
+    }
+
+    /// What is not a blind trough of one section is refused as before: a pin standing in the
+    /// trough, a far end that leans, a step's riser.
+    #[test]
+    fn a_trough_that_is_not_of_one_section_stays_refused() {
+        let sunk = trough_to_a_post(&round_tool(), (11.0, 18.0));
+        assert!(super::trough::heal(&sunk, &[end_wall(&sunk)]).unwrap().is_some());
+        let pin = cylinder(Vec3::new(20.0, 15.0, 5.0), Vec3::Z, 1.0, 5.5).unwrap();
+        let pinned = boolean(&sunk, &pin, BoolOp::Union).unwrap().unwrap();
+        assert!(super::trough::heal(&pinned, &[end_wall(&pinned)]).unwrap().is_none());
+        let lean = convex_polyhedron(&[
+            HalfSpace { n: Vec3::X, d: 30.0 },
+            HalfSpace { n: Vec3::new(-0.8, 0.0, 0.6), d: -0.8 * 27.0 + 0.6 * 12.0 },
+            HalfSpace { n: Vec3::Y, d: 29.0 },
+            HalfSpace { n: -Vec3::Y, d: -1.0 },
+            HalfSpace { n: Vec3::Z, d: 12.0 },
+            HalfSpace { n: -Vec3::Z, d: -5.0 },
+        ])
+        .unwrap();
+        let leaning = boolean(&sunk, &lean, BoolOp::Union).unwrap().unwrap();
+        assert!(super::trough::heal(&leaning, &[end_wall(&leaning)]).unwrap().is_none());
+        let block = box_solid(Vec3::ZERO, Vec3::new(50.0, 30.0, 12.0)).unwrap();
+        let step = box_solid(Vec3::new(14.0, -1.0, 7.0), Vec3::new(51.0, 31.0, 13.0)).unwrap();
+        let stepped = boolean(&block, &step, BoolOp::Cut).unwrap().unwrap();
+        assert!(super::trough::heal(&stepped, &[end_wall(&stepped)]).unwrap().is_none());
+    }
+
+    /// A piece of a split flat face beside a cylinder joins the piece not picked, the shape as it
+    /// was; both pieces picked, or a face not split, join nothing.
+    #[test]
+    fn a_piece_beside_a_cylinder_joins_the_rest_of_its_face() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 18.0, 10.0)).unwrap();
+        let notch = cylinder(Vec3::new(40.0, 0.0, -1.0), Vec3::Z, 6.0, 12.0).unwrap();
+        let notched = boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap();
+        let front = faces_where(&notched, |p| p.y.abs() < 1e-9);
+        let plane = solidcore_record::Plane { origin: Vec3::new(13.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let split = crate::split_faces(&notched, &front, &crate::SplitTool::Plane(plane)).unwrap();
+        let pieces = faces_where(&split, |p| p.y.abs() < 1e-9);
+        assert_eq!((split.face_count(), pieces.len()), (notched.face_count() + 1, 2));
+        for piece in &pieces {
+            let joined = super::join_face_pieces(&split, &[*piece]).unwrap().unwrap();
+            assert_eq!(joined.face_count(), notched.face_count());
+            assert!((joined.volume_at(1e-8).unwrap() - notched.volume_at(1e-8).unwrap()).abs() < 1e-7);
+        }
+        assert!(super::join_face_pieces(&split, &pieces).unwrap().is_none());
+        assert!(super::join_face_pieces(&notched, &front).unwrap().is_none());
+        // A front bent by a hair, which the kernel's join leaves in two: the piece beside the
+        // notch and the other each join all the same.
+        let outline = [(0.0, 0.0), (13.0, 0.0), (40.0, 1.1e-6), (40.0, 18.0), (0.0, 18.0)].map(|(x, y)| solidcore_record::Vec2::new(x, y));
+        let region = solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&outline), holes: vec![] };
+        let bent = crate::extrude(&solidcore_record::Plane::XY, &[region], 0.0, 10.0).unwrap().remove(0);
+        let bent = boolean(&bent, &notch, BoolOp::Cut).unwrap().unwrap();
+        let pieces = faces_where(&bent, |p| p.y.abs() < 1e-5);
+        assert_eq!((bent.face_count(), pieces.len()), (split.face_count(), 2));
+        for piece in &pieces {
+            let joined = super::join_face_pieces(&bent, &[*piece]).unwrap().unwrap();
+            assert_eq!(joined.face_count(), notched.face_count());
+            assert!((joined.volume_at(1e-8).unwrap() - bent.volume_at(1e-8).unwrap()).abs() < 1e-3);
+        }
+        assert!(super::join_face_pieces(&bent, &pieces).unwrap().is_none());
     }
 
     /// A rounded upright corner read back from STEP: deleting the ball and the two rounds that
