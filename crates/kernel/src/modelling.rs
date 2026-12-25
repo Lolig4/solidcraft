@@ -625,6 +625,16 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_ker
     solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
 }
 
+/// The faces `faces`, pieces of flat faces that are each split into several, joined to the pieces
+/// that stay (solidcore's adapter's `join_face_pieces`): of the offset family, as [`delete_faces`].
+///
+/// # Errors
+/// The stop, where one cut the join short.
+pub fn join_face_pieces(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::join_face_pieces(body, faces)
+}
+
 /// The solid that the faces `faces` of `body` (indices in its face order) stand for: what differs
 /// between the body and the body with those faces deleted and healed ([`delete_faces_grown`]).
 ///

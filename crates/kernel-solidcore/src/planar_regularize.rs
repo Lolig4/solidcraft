@@ -7,6 +7,8 @@ use crate::{KernelError, Result, guard};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
+use solidcraft_geom::Vec3Geom as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Points along edge `e` of `body` (ends and three inside), on the curve the body's kernel gives
@@ -153,6 +155,53 @@ impl Body {
     }
 }
 
+/// `record` with each flat face of `onto` on the plane of the flat face it names: its frame
+/// dropped square onto that plane. Its curves in the plane, its edges and its corners stay as
+/// they are, so it is only for planes the body does not tell apart: `None` where an end of an
+/// edge of such a face is farther from the plane than the body's tolerance, or a face is not flat.
+pub(crate) fn laid_on_one_plane(record: &brep::Brep, onto: &BTreeMap<usize, usize>) -> Option<brep::Brep> {
+    let v = |p: [f64; 3]| Vec3::from(p);
+    let mut out = record.clone();
+    for (&face, &other) in onto.iter().filter(|(face, other)| face != other) {
+        let (origin, n) = match record.faces.get(other)?.surface {
+            brep::Surface::Plane { origin, u_axis, v_axis } => (v(origin), v(u_axis).cross(v(v_axis)).normalized()?),
+            brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+                (v(origin), (v(u_point) - v(origin)).cross(v(v_point) - v(origin)).normalized()?)
+            }
+            _ => return None,
+        };
+        let drop = |p: Vec3| p - n * (p - origin).dot(n);
+        let face = out.faces.get_mut(face)?;
+        for edge in face.loops.iter().flat_map(|l| if let brep::Loop::Edges { edges } = l { edges.as_slice() } else { &[] }) {
+            for at in record.edges.get(edge.edge as usize)?.vertices {
+                if (v(record.vertices.get(at as usize)?.point) - origin).dot(n).abs() > record.tolerance {
+                    return None;
+                }
+            }
+        }
+        if face.nurbs.is_some() {
+            return None;
+        }
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        match &mut face.surface {
+            brep::Surface::Plane { origin: at, u_axis, v_axis } => {
+                let flat = |a: Vec3| a - n * a.dot(n);
+                let u = flat(v(*u_axis)).normalized()?;
+                let w = flat(v(*v_axis));
+                (*u_axis, *v_axis) = (xyz(u), xyz((w - u * w.dot(u)).normalized()?));
+                *at = xyz(drop(v(*at)));
+            }
+            brep::Surface::PlaneThrough { origin: at, u_point, v_point } => {
+                for p in [at, u_point, v_point] {
+                    *p = xyz(drop(v(*p)));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// SMLib's join of the faces either side of `eligible` (record edges of `body`, sorted), every
 /// other edge kept by a point at its middle: the result and its history over `[body]`. `None`
 /// when it joins nothing: SMLib cannot tell the kept edges by their points, there are too many
@@ -182,6 +231,24 @@ pub(crate) fn merge_edges(body: &Body, eligible: &[usize]) -> Result<Option<(Bod
         Err(solidcraft_smlib::Error::Ambiguous { .. }) => return Ok(None),
         r => r.map_err(failed)?,
     };
+    merged_from(body, &ob, &r)
+}
+
+/// [`merge_edges`] with the kept edges named by their place in the body, not by a point: also
+/// where a kept edge's middle lies on another edge, or there are more than SMLib takes points for.
+pub(crate) fn merge_edges_by_index(body: &Body, eligible: &[usize]) -> Result<Option<(Body, crate::history::History)>> {
+    let edges = body.kernel_record().edges.len();
+    let keep: Vec<usize> = (0..edges).filter(|k| eligible.binary_search(k).is_err()).collect();
+    let (sb, ob) = crate::native::smlib_operand_ordered(body)?;
+    let ob = ob.ok_or_else(|| failed("SMLib numbers the body's edges unlike its record"))?;
+    let keep = crate::heal::smlib_edges_for_record(&keep, edges, &ob);
+    let r = sb.tagged(0).map_err(failed)?.merge_faces_keeping_edges(&keep).map_err(failed)?;
+    merged_from(body, &ob, &r)
+}
+
+/// SMLib's join `r` of faces of `body`, checked, and its history over `[body]`; `None` where it
+/// joined nothing.
+fn merged_from(body: &Body, ob: &solidcraft_smlib::history::Order, r: &solidcraft_smlib::Brep) -> Result<Option<(Body, crate::history::History)>> {
     if r.counts().map_err(failed)?.first() == Some(&body.face_count()) {
         return Ok(None);
     }
@@ -189,9 +256,9 @@ pub(crate) fn merge_edges(body: &Body, eligible: &[usize]) -> Result<Option<(Bod
     if !check.is_valid() {
         return Err(failed(format!("SMLib's check refuses the result: {check}")));
     }
-    let (merged, or) = crate::native::body_from_smlib_ordered(&r)?;
+    let (merged, or) = crate::native::body_from_smlib_ordered(r)?;
     let or = or.ok_or_else(|| failed("the result's record is numbered unlike SMLib's body"))?;
-    let h = r.history().map_err(failed)?.history(std::slice::from_ref(&ob), &or).map_err(failed)?;
+    let h = r.history().map_err(failed)?.history(std::slice::from_ref(ob), &or).map_err(failed)?;
     Ok(Some((merged, h)))
 }
 
