@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{
+    Analysis, ConstraintKind, CurveKind, Hold, Sketch, drawing_change, keep_point_order, keep_sides_at_zero, solve_after_edit,
+    solve_after_edit_holding, solve_with,
+};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -588,13 +591,18 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
     offset
 }
 
+/// Two solves change a drawing equally when their measures differ by no more than this share:
+/// the noise of the solver, no preference.
+const SAME_CHANGE: f64 = 1e-4;
+
 /// A length dimension driven by `name` keeps its first point where it is when the value
 /// changes, so a rectangle's side grows from its first corner, not from both ends (#6070). A
 /// construction offset whose expression mentions `name` keeps its reference instead. An ordinary
 /// dimension that merely references `name` (a length of `width * 2`) is left to the normal
 /// solve, so both ends can still move. The sketch is solved here with those points held, before
 /// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
-/// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
+/// moves both ends), or changes more of the drawing than leaving them free does, evaluation
+/// solves as before. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
 /// another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
@@ -621,7 +629,12 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
             let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            let old = stored.driving_values();
+            let mut free = trial.clone();
+            solve_after_edit_holding(&mut trial, &hold, &reference, &old).keeps_orientation()
+                // Only where that is as little a change of the drawing as evaluation's solve makes.
+                && !(solve_after_edit(&mut free, &old, Some(&reference)).keeps_orientation()
+                    && drawing_change(&stored, &free) < drawing_change(&stored, &trial) * (1.0 - SAME_CHANGE))
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.

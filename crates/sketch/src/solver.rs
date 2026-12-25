@@ -3152,6 +3152,20 @@ pub fn solve_with(sk: &mut Sketch, hold: &Hold, reference: Option<&[Vec2]>, anal
 /// Driving values by constraint id (see [`Sketch::driving_values`]).
 pub type DrivingValues = std::collections::BTreeMap<String, f64>;
 
+/// A value edit solved with `hold` kept where it is: [`solve_with`] from the stored state,
+/// `reference` its positions and `old` its driving values, changing as little of the drawing as
+/// [`solve_after_edit`] does.
+pub fn solve_after_edit_holding(sk: &mut Sketch, hold: &Hold, reference: &[Vec2], old: &DrivingValues) -> SolveReport {
+    let old: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
+    solve_from(sk, hold, Some(reference), Analysis::StatusOnly, Some(&old), &mut Budget::full())
+}
+
+/// How much solving moved the drawing from `before` to `after` (the same entities), as value
+/// edits weigh it: the lines that changed, and a little for the points that moved.
+pub fn drawing_change(before: &Sketch, after: &Sketch) -> f64 {
+    local_edit::change_between(before, after)
+}
+
 /// [`solve`] after driving values changed: the sketch's geometry is its stored solved state,
 /// solved for `old` (by constraint id; constraints added since have none). A component the
 /// construction leaves to the iteration (a triconnected one) can fail to converge, or fold a

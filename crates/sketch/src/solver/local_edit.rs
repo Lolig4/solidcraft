@@ -267,6 +267,16 @@ fn snap(lay: &Layout, edges: &[Edge], vars: &[usize], x: &mut [f64], x0: &[f64],
     pin
 }
 
+/// How much `after` changes the drawing of `before` (the same entities): what [`keep_drawing`]
+/// makes least.
+pub(super) fn change_between(before: &Sketch, after: &Sketch) -> f64 {
+    let lay = layout(before, &Hold::default());
+    let (x0, x) = (initial_x(before, &lay), initial_x(after, &layout(after, &Hold::default())));
+    let (blocks, _) = build_blocks(before, &lay, &points_on_curves(before));
+    let vars: Vec<usize> = (0..lay.n).collect();
+    cost(&lay, &edges(before, &lay, &blocks, &vars), &vars, &x, &x0)
+}
+
 /// Solve the component again for the edited values as locally as the constraints allow, and
 /// put that into `x` in place of the least squares solution there when it solves, turns nothing
 /// over that that one keeps, and changes less of the drawing. A component the constraints
