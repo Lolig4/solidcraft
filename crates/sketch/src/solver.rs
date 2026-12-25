@@ -44,6 +44,8 @@ mod lm_memo;
 mod redundancy;
 pub use redundancy::{CONSISTENT, constraint_residual, determined_by, kind_residual};
 
+mod local_edit;
+
 const MAX_ITERS: usize = 500;
 /// Components of at least this many unknowns solve LM's steps with the sparse factorisation
 /// ([`Pattern`]); smaller ones with the dense elimination, which costs little at their size.
@@ -2022,8 +2024,16 @@ struct BlockColumns {
 
 impl SparseSystem {
     fn new(blocks: &[(Block, Vec<usize>)], col: &[usize], n: usize) -> SparseSystem {
-        let groups: Vec<Vec<usize>> =
-            blocks.iter().map(|(_, bv)| bv.iter().filter_map(|v| col.get(*v).copied().filter(|c| *c < n)).collect()).collect();
+        SparseSystem::with_groups(blocks, col, n, &[])
+    }
+
+    /// [`SparseSystem::new`] with room for entries between the columns of each of `extra` too.
+    fn with_groups(blocks: &[(Block, Vec<usize>)], col: &[usize], n: usize, extra: &[Vec<usize>]) -> SparseSystem {
+        let groups: Vec<Vec<usize>> = blocks
+            .iter()
+            .map(|(_, bv)| bv.iter().filter_map(|v| col.get(*v).copied().filter(|c| *c < n)).collect())
+            .chain(extra.iter().cloned())
+            .collect();
         let pattern = Pattern::new(n, &groups);
         let normal = Normal::new(n, &groups);
         let slots = pattern.bind(&normal);
@@ -5468,6 +5478,16 @@ fn solve_inner(
         iterations += its;
         if let Some(r) = kept {
             residual = r;
+        }
+        // Where the edit leaves freedom, it changes as little of the drawing as it can.
+        if let Some(edit) = &edit {
+            let (its, local) = local_edit::keep_drawing(sk, &lay, &sub, vars, &mut x, &x0, &mut col, edit, residual, budget);
+            iterations += its;
+            if let Some(r) = local {
+                residual = r;
+                report_flips = true;
+            }
+            columns(&mut col, vars, vars);
         }
         if report_flips
             && residual < ACCEPT

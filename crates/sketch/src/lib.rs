@@ -394,6 +394,8 @@ mod least_motion_tests;
 #[cfg(test)]
 mod line_circle_tests;
 #[cfg(test)]
+mod local_edit_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod thin_tests;
