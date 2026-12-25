@@ -19,7 +19,7 @@ use solidcore_ops::*;
 
 /// A block `long` by 9 by `floor` high with a wall on it from y = `wall` on, its foot rounded by
 /// `foot`; its end at x = `long` is cut from the wall's upright edge down to the front, `slant`
-/// of x for each y. Mirrored, x runs the other way.
+/// of x for each y, starting `off` past the wall. Mirrored, x runs the other way.
 #[derive(Clone, Copy, Debug)]
 struct Part {
     long: f64,
@@ -27,6 +27,7 @@ struct Part {
     wall: f64,
     foot: f64,
     slant: f64,
+    off: f64,
     mirrored: bool,
 }
 
@@ -36,6 +37,7 @@ const PART: Part = Part {
     wall: 5.5,
     foot: 0.9,
     slant: 1.0,
+    off: 0.0,
     mirrored: false,
 };
 
@@ -71,11 +73,11 @@ impl Part {
 
     /// The point of the slanting plane at `y` and `z`.
     fn on_cut(self, y: f64, z: f64) -> [f64; 3] {
-        self.at([self.long - self.slant * (self.wall - y), y, z])
+        self.at([self.long - self.slant * (self.wall + self.off - y), y, z])
     }
 
     fn cut(self, b: Body) -> Body {
-        let (l, w) = (self.long, self.wall);
+        let (l, w) = (self.long, self.wall + self.off);
         let mut pts = vec![
             self.on_cut(0.0, -1.0),
             self.at([l + 1.0, 0.0, -1.0]),
@@ -217,8 +219,16 @@ fn a_round_that_would_roll_on_to_the_floor_ends_square() {
 /// Every point of the round's faces is where a ball of the radius touches it from within that
 /// lies in the part as it was: the round is the ball's, on every piece of its way. Asked from
 /// points inside the result whose nearest boundary point is on one of the round's faces, so the
-/// line on through them is square to the face there.
-fn is_the_balls(before: &Body, after: &Body, made: &[usize], r: f64, corner: [f64; 3], what: &str) {
+/// line on through them is square to the face there. `turn` is how far the part's own edges turn
+/// where they should run on straight: the ball's centre is not told closer than that.
+fn is_the_balls(
+    before: &Body,
+    after: &Body,
+    made: &[usize],
+    (r, turn): (f64, f64),
+    corner: [f64; 3],
+    what: &str,
+) {
     let (mut k, mut was) = kernel_copy(before);
     let (mut l, mut now) = kernel_copy(after);
     let round: Vec<_> = made.iter().map(|&i| now.face_list()[i]).collect();
@@ -259,7 +269,7 @@ fn is_the_balls(before: &Body, after: &Body, made: &[usize], r: f64, corner: [f6
     for (c, gap) in centres.iter().zip(gaps) {
         let d = gap.unwrap().distance;
         assert!(
-            (d - r).abs() < 2e-5 * r.max(1.0),
+            (d - r).abs() < 2e-5 * r.max(1.0) + turn * r,
             "{what}: ball at {c:?} is {d} off"
         );
     }
@@ -268,21 +278,26 @@ fn is_the_balls(before: &Body, after: &Body, made: &[usize], r: f64, corner: [f6
 /// The slanting cut's edges along the floor, along the first round and up the corner, rounded in
 /// one: between the first two the foot's round comes to a point, and the ball rolls over it. With
 /// the first round's own radius it then stands still on that round. Picked in every order, on
-/// either side.
+/// either side, and with the cut a hair off the wall's edge, within the tolerance: the edges then
+/// meet at the point at an angle that goes with the root of that hair.
 #[test]
 fn a_round_rolls_over_a_foot_round_that_comes_to_a_point_between_its_edges() {
     all_fixes();
-    for (foot, first, slant, r, mirrored, order) in [
-        (0.9, 0.9, 1.0, 0.45, false, [0, 1, 2]),
-        (0.9, 0.9, 1.0, 0.9, true, [2, 0, 1]),
-        (0.9, 0.9, 1.0, 0.1, true, [1, 2, 0]),
-        (1.2, 1.2, 1.0, 1.2, false, [2, 1, 0]),
-        (1.2, 0.9, 0.75, 0.5, true, [0, 2, 1]),
-        (1.2, 0.9, 0.75, 0.9, false, [1, 0, 2]),
+    for (foot, first, slant, r, mirrored, off, order) in [
+        (0.9, 0.9, 1.0, 0.45, false, 0.0, [0, 1, 2]),
+        (0.9, 0.9, 1.0, 0.9, true, 0.0, [2, 0, 1]),
+        (0.9, 0.9, 1.0, 0.1, true, 0.0, [1, 2, 0]),
+        (1.2, 1.2, 1.0, 1.2, false, 0.0, [2, 1, 0]),
+        (1.2, 0.9, 0.75, 0.5, true, 0.0, [0, 2, 1]),
+        (1.2, 0.9, 0.75, 0.9, false, 0.0, [1, 0, 2]),
+        (0.7, 0.7, 1.0, 0.7, false, 2e-8, [0, 1, 2]),
+        (0.7, 0.7, 1.0, 0.7, true, -2e-8, [0, 1, 2]),
+        (0.9, 0.9, 1.0, 0.45, false, -2e-8, [2, 1, 0]),
     ] {
         let part = Part {
             foot,
             slant,
+            off,
             mirrored,
             ..PART
         };
@@ -298,7 +313,22 @@ fn a_round_rolls_over_a_foot_round_that_comes_to_a_point_between_its_edges() {
         assert_eq!(made.made.len(), 4, "{what}");
         assert_eq!(faces(&b), faces(&before) + 4, "{what}");
         let corner = part.on_cut(part.wall - foot, part.floor);
-        is_the_balls(&before, &b, &made.made, r, corner, &what);
+        let after = volume(&b);
+        let turn = (2.0 * part.off.abs() / foot).sqrt();
+        is_the_balls(&before, &b, &made.made, (r, turn), corner, &what);
+        if off != 0.0 {
+            // it takes off what it does where the cut meets the wall's edge exactly
+            let b = Part { off: 0.0, ..part }.rounded_first(first);
+            let sharp = volume(&b);
+            let picks = part.along_cut(&b, first);
+            let edges: Vec<usize> = order.iter().map(|&i| picks[i]).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            let (got, wanted) = (volume(&before) - after, sharp - volume(&b));
+            assert!(
+                (got - wanted).abs() < 1e-5,
+                "{what}: took {got}, not {wanted}"
+            );
+        }
     }
 }
 
@@ -312,4 +342,100 @@ fn a_round_wider_than_the_round_after_the_point_is_refused() {
     let made = blend(&b, Blend::Round, &edges, &[1.1], &[], Corners::Filled);
     assert!(made.is_err(), "{made:?}");
     assert!((volume(&b) - was).abs() < 1e-9);
+}
+
+/// A plate 18 by 14 by 5 whose corner is cut at 45 degrees from the edge of a boss flush with its
+/// side, `off` past that edge: the boss's foot and top rounded by `r`, then its end, then the cut's
+/// edges, which run on from the floor over the end's round.
+fn plate_cut_beside_a_boss(r: f64, off: f64) -> (Body, Blended) {
+    let (w, d, y, long, up) = (18.0, 14.0, 9.5, 4.0, 2.0);
+    let slant = d - y;
+    let outline = [
+        [0.0, 0.0],
+        [w, 0.0],
+        [w, y + off],
+        [w - slant, d + off],
+        [0.0, d + off],
+    ];
+    let plate = built(move |k| {
+        let mut curves = Vec::new();
+        for i in 0..outline.len() {
+            let (a, c) = (outline[i], outline[(i + 1) % outline.len()]);
+            curves.push(Curve::from(create_line_segment(
+                Vec3::new(a[0], a[1], 0.0),
+                Vec3::new(c[0], c[1], 0.0),
+            )?));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        create_taper_extrude(k, &refs, 5.0, 0.0, 3, false)
+    });
+    let boss = make_box([w - long, 3.0, 5.0], [long, y - 3.0, up]).unwrap();
+    let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let (x, m, top, g) = (
+        w - long,
+        w - 0.5 * long,
+        5.0 + up,
+        r * (1.0 - 0.5_f64.sqrt()),
+    );
+    let (half, side) = (5.0 + 0.5 * up, 6.0);
+    let foot = [
+        [m, y, top],
+        [m, 3.0, top],
+        [m, 3.0, 5.0],
+        [m, y, 5.0],
+        [x, side, 5.0],
+        [x, 3.0, half],
+        [x, side, top],
+        [x, y, half],
+    ];
+    round(&b, &foot, r).unwrap();
+    let end = [
+        [w, 3.0, half],
+        [w, 3.0 + g, top - g],
+        [w, side, top],
+        [w, y - g, top - g],
+        [w, y, half],
+    ];
+    round(&b, &end, r).unwrap();
+    // the edge the end's round has on the cut's plane, between the floor and the upright edge
+    let on_plane = {
+        let (k, brep) = kernel_copy(&b);
+        let q = Vec3::new(w - 0.355 * r, y + 0.355 * r, 5.0 - 0.055 * r);
+        brep.edge_list()
+            .iter()
+            .map(|&e| {
+                solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0
+    };
+    let (floor, upright) = ([w - 2.0 * r, y + 2.0 * r, 5.0], [w, y, 2.5]);
+    let edges = [edge_at(&b, floor), edge_at(&b, upright), on_plane];
+    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("r {r} off {off}: {e:?}"));
+    (b, made)
+}
+
+/// The cut a hair to either side of the boss's edge, within the tolerance, comes out as the one
+/// that meets it.
+#[test]
+fn a_round_rolls_over_a_foot_round_beside_a_cut_a_hair_off_its_boss() {
+    all_fixes();
+    for r in [0.7, 0.85] {
+        let (exact, made) = plate_cut_beside_a_boss(r, 0.0);
+        for off in [2e-8, -2e-8, 1e-7] {
+            let what = format!("r {r} off {off}");
+            let (b, now) = plate_cut_beside_a_boss(r, off);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            assert_eq!(faces(&b), faces(&exact), "{what}");
+            assert_eq!(now.made.len(), made.made.len(), "{what}");
+            let gap = volume(&b) - volume(&exact);
+            assert!(gap.abs() < 1e-5, "{what}: {gap}");
+        }
+    }
 }

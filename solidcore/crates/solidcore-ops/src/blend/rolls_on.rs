@@ -226,7 +226,11 @@ fn standing_tool(ball: &Standing, radius: f64) -> Result<Option<Body>> {
     let Some(cone) = less(prism(&ball.cube)?, ball.past_sides.iter().map(prism))? else {
         return Ok(None);
     };
-    let sphere = crate::body::make_sphere(a3(ball.centre), radius)?;
+    let sphere = crate::body::make_sphere([0.0; 3], radius)?;
+    sphere.transform(&crate::affine::from_frame(
+        r3(ball.centre),
+        ball.axes.map(r3),
+    ))?;
     let faces = with_body("blend_rolls_on", &sphere, |_, b| {
         Ok(Ok::<_, Error>(b.face_list().len()))
     })??;

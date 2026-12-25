@@ -25,7 +25,7 @@
 //! Every kind is read exactly ([`exact_implicit_of`]); an end or a contact that is not where the
 //! closed form has it plans nothing.
 
-use crate::blend::chamfer_side::outward;
+use crate::blend::chamfer_side::{outward, SIDES_CHAIN_TURN};
 use crate::blend::fill_past_rim::{any_square_to, exact_implicit_of, Piece};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::math::det;
@@ -90,6 +90,10 @@ pub struct Standing {
     pub cube: Prism,
     /// What lies outside the cone of the three contacts.
     pub past_sides: [Prism; 3],
+    /// The ball's own x, y and z axes: its seam runs from pole to pole through x, on the far side
+    /// from the contacts, and the poles are square to the middle of them. An edge of the piece the
+    /// ball leaves never runs on the seam or a hair beside it, wherever the part lies.
+    pub axes: [Vec3; 3],
 }
 
 /// One vertex where the cylinder comes to a point between two picked edges.
@@ -438,9 +442,10 @@ fn smooth(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether `f` runs straight on from `e` at `v`.
+/// Whether `f` runs straight on from `e` at `v`: by the turn a tangent chain runs on with. Two
+/// arcs that touch at `v` only within the tolerance turn there by the root of what they miss by.
 fn runs_straight(k: &Kernel, b: &Brep, e: EdgeId, f: EdgeId, v: VertexId) -> Result<bool> {
-    Ok(turn_at(k, b, e, f, v)?.is_some_and(|t| t <= 1e2 * ALIGNED))
+    Ok(turn_at(k, b, e, f, v)?.is_some_and(|t| t < SIDES_CHAIN_TURN))
 }
 
 fn end_other_than(b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<VertexId>> {
@@ -934,6 +939,8 @@ fn standing_ball(centre: Vec3, to: [Vec3; 3], half: f64) -> Option<Standing> {
         past(centre, if inside > 0.0 { n * -1.0 } else { n }, 4.0 * half)
     };
     let [u, v, w] = to;
+    let x = (u + v + w).unitize().ok()? * -1.0;
+    let z = any_square_to(x).ok()?;
     Some(Standing {
         centre,
         cube: Prism {
@@ -942,6 +949,7 @@ fn standing_ball(centre: Vec3, to: [Vec3; 3], half: f64) -> Option<Standing> {
             levels: [-half, half],
         },
         past_sides: [side(u, v, w)?, side(v, w, u)?, side(w, u, v)?],
+        axes: [x, z.cross(x), z],
     })
 }
 
