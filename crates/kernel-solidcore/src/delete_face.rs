@@ -3657,6 +3657,29 @@ mod tests {
         }
     }
 
+    /// A wall in three pieces a hair apart, with four edges at the corner of a step in it: the
+    /// step's edges round as those of a wall in one face, and the pieces join to it.
+    #[test]
+    fn a_round_at_a_corner_where_the_wall_is_split_builds() {
+        let stepped = |off: [f64; 2]| {
+            let low = box_solid(Vec3::ZERO, Vec3::new(9.0, 7.0, 5.0)).unwrap();
+            let right = box_solid(Vec3::new(9.0, off[0], 0.0), Vec3::new(14.0, 7.0, 19.0)).unwrap();
+            let thin = box_solid(Vec3::new(7.5, off[1], 5.0), Vec3::new(9.0, 7.0, 19.0)).unwrap();
+            let both = boolean(&low, &right, BoolOp::Union).unwrap().unwrap();
+            boolean(&both, &thin, BoolOp::Union).unwrap().unwrap()
+        };
+        let (one, split) = (stepped([0.0, 0.0]), stepped([3e-8, -2e-8]));
+        let wall = |b: &crate::Body| faces_where(b, |p| p.y.abs() < 1e-6);
+        assert_eq!((wall(&one).len(), wall(&split).len()), (1, 3));
+        let picks = [Vec3::new(7.5, 0.0, 12.0), Vec3::new(3.0, 0.0, 5.0)];
+        let rounded = |b: &crate::Body| crate::blend::fillet_removing(b, &picks, 1.25, crate::FilletTurn::Mitre).unwrap().0;
+        let (plain, joined) = (rounded(&one), rounded(&split));
+        assert!((plain.volume_at(1e-8).unwrap() - joined.volume_at(1e-8).unwrap()).abs() < 1e-4);
+        let middle =
+            wall(&split).into_iter().find(|&f| super::join_face_pieces(&split, &[f]).unwrap().is_some_and(|b| b.face_count() == one.face_count()));
+        assert!(middle.is_some());
+    }
+
     /// What is not a blind trough of one section is refused as before: a pin standing in the
     /// trough, a far end that leans, a step's riser.
     #[test]
