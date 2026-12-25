@@ -34,7 +34,23 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
                 _ => None,
             });
         }
-        let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b)));
+        let r = match guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)) {
+            // A body that touches itself along a cylinder's seam: once more with that line split.
+            Err(e @ (KernelError::Failed(_) | KernelError::Wrapper { .. })) if !stopped() => crate::blend::or_refused(e, || {
+                let again =
+                    guard("SMLib boolean", || crate::touching_seam::split_and_run(a, b, |a, b| crate::smlib_boolean::smlib_boolean(a, b, op)));
+                match again {
+                    Err(e) if stopped() => Err(e),
+                    Err(e) => {
+                        log::debug!("boolean: refused with the touching seams split too: {e}");
+                        Ok(None)
+                    }
+                    again => again,
+                }
+            }),
+            r => r,
+        };
+        let r = r.map(|made| made.map(|body| crease_flips_cut(body, a, b)));
         with_operand_roles(a, b, op, r)
     })
 }
@@ -48,6 +64,11 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 /// The first cut that fails.
 pub fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
     crate::smlib_boolean::cut_in_turn(body, tools, cut)
+}
+
+/// Whether the work was told to stop.
+fn stopped() -> bool {
+    crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// A boolean's result with each edge cut where its crease turns over
