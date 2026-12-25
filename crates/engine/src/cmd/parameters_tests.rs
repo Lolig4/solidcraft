@@ -3894,3 +3894,28 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+/// A stem standing on the middle of a box, dimensioned from its free end down: keeping that
+/// first end where it is would move the whole box, the free solve moves the end alone.
+#[test]
+fn a_dimensions_first_point_is_not_held_where_that_moves_more_of_the_drawing() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 30], [20, 20]]}));
+    let si = run(&mut s, "sketch.inspect", json!({}));
+    let near = |v: &Value, x: f64, y: f64| (v[0].as_f64().unwrap() - x).abs() < 1e-6 && (v[1].as_f64().unwrap() - y).abs() < 1e-6;
+    let foot = si["points"].as_array().unwrap().iter().find(|p| near(&p["at"], 20.0, 20.0)).unwrap()["id"].clone();
+    let stem = si["curves"].as_array().unwrap().iter().find(|c| c["type"] == "line" && near(&c["start_at"], 20.0, 30.0)).unwrap()["id"].clone();
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": foot, "b": "l3"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [stem], "value": "h = 10"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let points = |s: &Session| s.doc.sketch(id).unwrap().points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    let before = points(&s);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "12"}));
+    let after = points(&s);
+    let moved: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a.dist(**b) > 1e-6).collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!((moved[0].1.y - 32.0).abs() < 1e-6, "{moved:?}");
+}
