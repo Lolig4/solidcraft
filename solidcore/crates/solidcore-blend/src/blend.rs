@@ -60,6 +60,7 @@ pub mod rim_run_out;
 pub mod round_chain;
 pub mod round_into_wall;
 pub use solidcore_kernel::blend::round_room;
+pub mod rolls_on;
 pub mod rounds_run_into;
 pub mod run_on;
 pub mod run_out;
