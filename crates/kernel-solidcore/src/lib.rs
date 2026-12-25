@@ -287,6 +287,7 @@ mod thread_tests;
 mod tolerance_heal;
 mod topo;
 pub mod topology;
+mod touching_seam;
 mod tspline;
 #[cfg(test)]
 mod untouched_faces_tests;
