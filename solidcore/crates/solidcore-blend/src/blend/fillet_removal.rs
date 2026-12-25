@@ -130,6 +130,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p3::set_out_of_bounds_enabled;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -1429,8 +1430,10 @@ impl FilletRemoval {
             )?;
             let start_dir: Vec3 = new_vtx_pt - b.vertex(vtx)?.point;
 
-            let mut end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
-            let mut tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
+            let end_face = self.end_face(which_end)?;
+            let tan_face = self.tan_face(which_side)?;
+            let mut end_surf = out_of_bounds_copy(b, end_face)?;
+            let mut tan_surf = out_of_bounds_copy(b, tan_face)?;
             let mut uv_domain_end = end_surf.natural_uv_domain_with_nurb(k)?;
             let mut uv_domain_tan = tan_surf.natural_uv_domain_with_nurb(k)?;
 
@@ -1440,7 +1443,8 @@ impl FilletRemoval {
 
             // Not upstream: traced within the surfaces' own domains first; a trace that stops
             // short of the new corner is made again with planes continued, as for the new
-            // edge (a plane imported or extruded at its face's size ends at the old corner).
+            // edge (a plane imported or extruded at its face's size ends at the old corner),
+            // and cylinders along their axis (a round ends where the round removed here met it).
             // An edge that does not reach its vertex is no edge: refused.
             let reach = 10.0 * tol;
             let mut found = None;
@@ -1448,6 +1452,8 @@ impl FilletRemoval {
                 if continued {
                     continue_plane(&mut end_surf, &uv_domain_end);
                     continue_plane(&mut tan_surf, &uv_domain_tan);
+                    continue_cylinder(k, end_face, &mut end_surf, &uv_domain_end)?;
+                    continue_cylinder(k, tan_face, &mut tan_surf, &uv_domain_tan)?;
                 }
                 let int = end_surf
                     .point_based_surface_intersect(
@@ -2295,6 +2301,28 @@ fn continue_plane(s: &mut Surface, domain: &Extent2d) {
     }
 }
 
+/// Not upstream: [`continue_plane`] for a cylinder, continued along its axis alone: its
+/// B-spline is straight that way, so the end spans run on over the same cylinder with the same
+/// parameters. Round the axis it keeps its domain.
+fn continue_cylinder(k: &Kernel, face: FaceId, s: &mut Surface, domain: &Extent2d) -> Result<()> {
+    if !matches!(
+        AnalyticSupport::of(s),
+        Some(AnalyticSupport::Cylinder { .. })
+    ) {
+        return Ok(());
+    }
+    let along_u = matches!(s.kind(), SurfaceKind::Cone(c) if c.rev().swap_uv());
+    let (dir, ends) = if along_u {
+        (SurfParamType::U, domain.u_interval())
+    } else {
+        (SurfParamType::V, domain.v_interval())
+    };
+    expand_boundary_span(k, face, s, ends.min(), dir)?;
+    expand_boundary_span(k, face, s, ends.max(), dir)?;
+    let grown = s.natural_uv_domain_with_nurb(k)?;
+    update_analytical_domain(k, s, &grown)
+}
+
 /// Not upstream: the section of two tangent faces by an end plane, where both are ruled square
 /// to it: a plane square to the end plane is a line in it, a cylinder about the end plane's
 /// normal a circle. Points are kept in the end plane's own coordinates (`origin`, `x`, `y`).
@@ -2478,6 +2506,17 @@ fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<(
     if !surface.is_kind_of(BSplineSurface::TYPE)? {
         return Ok(());
     }
+    // Not upstream: the analytic domain is the whole B-spline's, which can reach past the
+    // face's (a hole's wall, made longer than the hole is deep). Set to the face's part alone,
+    // it stretched that part over the whole B-spline and moved every point. A plane has no
+    // such map between the two.
+    let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
+    let basis = surface.natural_uv_domain_with_nurb(k)?;
+    if !plane && domain.is_contained_by(&basis, 0.0) {
+        return Ok(());
+    }
+    let whole = if plane { *domain } else { domain.union(&basis) };
+    let domain = &whole;
     for (param, dir) in [
         (domain.min().x, SurfParamType::U),
         (domain.max().x, SurfParamType::U),

@@ -1,0 +1,1 @@
+offset: Delete Face runs a round on past its own end to a slanted wall, and leaves a hole's wall beside it as it was

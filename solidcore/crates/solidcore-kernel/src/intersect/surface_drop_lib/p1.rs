@@ -1695,7 +1695,15 @@ impl Surface {
         }
 
         // get the surface parameter start/end points
-        let uv_end = uv_domain.clamp_point(start_uv + dir_vec * ivl_size / scale);
+        let reached = start_uv + dir_vec * ivl_size / scale;
+        let uv_end = uv_domain.clamp_point(reached);
+        // not upstream: the stations were measured on the line at the start's speed. One the
+        // domain cuts short by more than the tolerance is another line, with the right ends and
+        // the curve's points elsewhere in between (an arc run on past the surface's next knot).
+        let cut = (reached - uv_end).length() * if dir_vec.x == 0.0 { dv } else { du }.length();
+        if exact.is_none() && cut > approx_tol_3d {
+            return Ok(IsoDrop::none());
+        }
         let (uv_start, uv_end) = match exact {
             Some(iso) => (Point3::from(iso.at(iso.t0)), Point3::from(iso.at(iso.t1))),
             None => (Point3::from(start_uv), Point3::from(uv_end)),
