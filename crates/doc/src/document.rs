@@ -7713,6 +7713,13 @@ pub struct Feature {
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
+    /// The largest of the pieces this cut or hole splits a body into keeps its name, among those
+    /// that can be measured, whether or not the cut made a face on each: a cut can part a body
+    /// along faces it already had and leave a sliver (`lineage::order_lumps`). Set on a cut when it
+    /// is made; one without it (saved before then) goes by the face order there, as older builds
+    /// did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measured_piece_order: bool,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
     /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
     /// kernel's face order. That order can change with a tube's length, and every tube had the
@@ -11227,6 +11234,7 @@ impl Document {
             kernel_piece_order: false,
             least_face_piece_order: false,
             name_kept_by: None,
+            measured_piece_order: false,
             section_face_order: false,
             sheet_walls: Vec::new(),
             plate_face_history: false,

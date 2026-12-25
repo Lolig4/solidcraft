@@ -1794,6 +1794,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.plate_face_history = plate_face_history;
         // A cut or a join made now gives a body's name to its largest piece (#29302, #37253).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
+        f.measured_piece_order = solidcraft_doc::names_pieces_by_size(f);
         f.participants = participants;
         f.participant_features = participant_features;
         f.touching = touching;

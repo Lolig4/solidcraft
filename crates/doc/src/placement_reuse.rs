@@ -1526,6 +1526,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         name_kept_by,
+        measured_piece_order,
         section_face_order,
         plate_face_history,
         sheet_walls,
@@ -1564,6 +1565,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
+        && *measured_piece_order == b.measured_piece_order
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls

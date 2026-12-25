@@ -1909,7 +1909,8 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             None => Vec::new(),
         };
         let held = (0..keys.len()).filter(|at| !joined || own.get(*at).is_some_and(|faces| !faces.is_empty())).collect();
-        prepared.push(Prepared { members, had, keys, source, own, held, apart, joined, cuts });
+        let measured = origin.feature.measured_piece_order;
+        prepared.push(Prepared { members, had, keys, source, own, held, apart, joined, cuts, measured });
     }
     // Which piece of each family takes the body's name: the largest when the cut first splits one
     // body, then the one the record names.
@@ -1924,7 +1925,7 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
                 Some(p) => {
                     if let Some(slot) = chosen.get_mut(*f) {
                         let of_body: Vec<(PieceKey, usize)> = p.held.iter().filter_map(|at| p.keys.get(*at).cloned()).collect();
-                        *slot = largest_piece(bodies, &of_body, &origin.feature.name).and_then(|k| p.held.get(k).copied());
+                        *slot = largest_piece(bodies, &of_body, &origin.feature.name, p.measured).and_then(|k| p.held.get(k).copied());
                     }
                     false
                 }
@@ -2011,12 +2012,16 @@ const SAME_SIZE: f64 = 1e-6;
 
 /// The place in `keys` (pieces of one body in face order) of the first of the largest pieces, by
 /// the kernel's exact measure. `None` when a piece is open or the measure fails: then the face
-/// order stands.
-fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: &str) -> Option<usize> {
+/// order stands. With `measured` such a piece is left out instead, and the largest of the rest is
+/// taken.
+fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: &str, measured: bool) -> Option<usize> {
     let volume = |i: &usize| bodies.get(*i).filter(|b| b.is_closed()).and_then(crate::ModelBody::volume).filter(|v| v.is_finite());
-    let volumes = solidcraft_kernel::guard(what, || Ok(keys.iter().map(|(_, i)| volume(i)).collect::<Option<Vec<f64>>>())).ok().flatten()?;
-    let max = volumes.iter().copied().fold(0.0, f64::max);
-    volumes.iter().position(|v| max > 0.0 && *v >= max * (1.0 - SAME_SIZE))
+    let volumes = solidcraft_kernel::guard(what, || Ok(keys.iter().map(|(_, i)| volume(i)).collect::<Vec<Option<f64>>>())).ok()?;
+    if !measured && volumes.iter().any(Option::is_none) {
+        return None;
+    }
+    let max = volumes.iter().flatten().copied().fold(0.0, f64::max);
+    volumes.iter().position(|v| max > 0.0 && v.is_some_and(|v| v >= max * (1.0 - SAME_SIZE)))
 }
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in
@@ -2040,18 +2045,22 @@ struct Prepared {
     joined: bool,
     /// The feature is a cut or a hole.
     cuts: bool,
+    /// The cut goes by size wherever its pieces hold faces of the body
+    /// ([`crate::Feature::measured_piece_order`]).
+    measured: bool,
 }
 
 impl Prepared {
     /// Whether one of the pieces can be told to keep the body's name: for a cut, every piece
-    /// holds faces of the body and faces the cut made on it; for a join that keeps pieces apart,
+    /// holds faces of the body and, unless the cut goes by measured size, faces the cut made on
+    /// it; for a join that keeps pieces apart,
     /// two or more hold faces of the body.
     fn eligible(&self) -> bool {
         self.source.is_some()
             && if self.joined {
                 self.had.is_some() && self.held.len() > 1
             } else {
-                self.cuts && self.keys.iter().all(|((outside, made, _), _)| !outside && made.is_some())
+                self.cuts && self.keys.iter().all(|((outside, made, _), _)| !outside && (self.measured || made.is_some()))
             }
     }
 
