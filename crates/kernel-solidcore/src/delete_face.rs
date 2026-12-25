@@ -3680,6 +3680,41 @@ mod tests {
         assert!(middle.is_some());
     }
 
+    /// A plate with a slanted corner that runs into a hole, the edges of the top along the side
+    /// and the slant rounded: the slant's round goes, and the side's round runs on to the slant,
+    /// as where only the side's edge was rounded.
+    #[test]
+    fn a_round_between_a_round_and_a_hole_comes_off_a_slanted_corner() {
+        for (slant, r) in [(3.0, 1.0), (4.5, 0.7), (3.4, 1.3)] {
+            let corner = [(0.0, 0.0), (21.0, 0.0), (21.0, 16.0 - slant), (21.0 - slant, 16.0), (0.0, 16.0)];
+            let outer = solidcore_record::Loop2::polygon(&corner.map(|(x, y)| solidcore_record::Vec2::new(x, y)));
+            let block =
+                crate::extrude(&solidcore_record::Plane::XY, &[solidcore_record::Region2 { outer, holes: vec![] }], 0.0, 6.5).unwrap().remove(0);
+            let hole = cylinder(Vec3::new(21.0 - slant - 0.8, 16.3, -1.0), Vec3::Z, 1.7, 9.0).unwrap();
+            let plate = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+            let (side, slanted) = (Vec3::new(21.0, 5.0, 6.5), Vec3::new(21.0 - slant / 4.0, 16.0 - 3.0 * slant / 4.0, 6.5));
+            let one = fillet(&plate, &[side], r).unwrap();
+            let both = fillet(&plate, &[side, slanted], r).unwrap();
+            let picks = faces_where(&both, |p| {
+                let (out, up) = ((p.x + p.y - (37.0 - slant)) / std::f64::consts::SQRT_2, p.z - 6.5);
+                ((out + r).det_hypot(up + r) - r).abs() < 1e-3 && out > -r - 1e-3 && up > -r - 1e-3
+            });
+            assert_eq!(picks.len(), 1, "slant {slant}, r {r}: {picks:?}");
+            let healed = delete_faces(&both, &picks).unwrap();
+            assert_eq!(healed.face_count(), one.face_count(), "slant {slant}, r {r}");
+            let [got, want] = [&healed, &one].map(|b| b.volume_at(1e-9).unwrap());
+            assert!((got - want).abs() < 1e-6 * want, "slant {slant}, r {r}: volume {got}, not {want}");
+            // and the side's round after it, as if nothing had been rounded
+            let side_round = faces_where(&healed, |p| {
+                ((p.x - 21.0 + r).det_hypot(p.z - 6.5 + r) - r).abs() < 1e-3 && p.x > 21.0 - r - 1e-3 && p.z > 6.5 - r - 1e-3
+            });
+            assert_eq!(side_round.len(), 1, "slant {slant}, r {r}: {side_round:?}");
+            let sharp = delete_faces(&healed, &side_round).unwrap();
+            let [got, want] = [&sharp, &plate].map(|b| b.volume_at(1e-9).unwrap());
+            assert!((got - want).abs() < 1e-6 * want, "slant {slant}, r {r}: volume {got}, not {want}");
+        }
+    }
+
     /// What is not a blind trough of one section is refused as before: a pin standing in the
     /// trough, a far end that leans, a step's riser.
     #[test]
