@@ -679,6 +679,29 @@ tolerance, the cut is no edge of the corner and the end is the tangent end on th
 one face (`fillet_corner::topology::wall_in_two_faces`). A face between T and the other side edge
 that is not such a continuation only touches the blend, and the rail ends on T as on any edge.
 
+**The ball rolls on over an earlier round's cylinder.** Where the foot of a wall was rounded first, a
+concave cylinder C joins the wall and the floor smoothly, and a later cut or round can leave C touching
+the edge to round only at a vertex, or not at all past the edge's end. The ball still rolls on C there,
+with a plane face P on its other side: its centre runs where C carried out by r (radius ρ + r about C's
+axis) meets P carried in by r, a closed form, with sections square to it (`blend/rolls_on.rs`).
+- *A convex round's end.* The edge lies between two planes, one of which goes on into C along a line
+  square to the edge, and the face the edge ends on leaves the end in a cusp (its edges there run
+  straight on from the edge). The round is built ending square, as any end; then what the ball takes off
+  past that section, over C, is taken off too, and the end's face trims it. This holds where that face
+  has cut the ball's way off before it leaves C. Where it has not (a ball wider than C's round, going on
+  over the floor), and with a tangent chain that takes the end's face's edge in, nothing changes.
+- *A pinch.* Two picked edges run straight on into one another at a vertex, P on one side, and C comes
+  to a point there between their other faces. No section across either edge stands on C, so the
+  executives refuse the join at every size. The way over C is built apart: the part's corner between the
+  ball's sections where it comes onto C and leaves it is taken out of a copy, the rest of the edges are
+  rounded there (they end on the cut's walls, square), and what that took off, with what the ball takes
+  off over C, is taken off the part. Where the face after C is a round of the ball's own radius the ball
+  cannot roll on it: it stands still, held by P, C and that round, until it touches the next edge's
+  plane, and takes off the cone of its contacts less the ball, a piece of a sphere.
+Each piece is built on a local model of the faces it touches. It is given up, for the square end or the
+refusal, where a side of a tool is left on the part, where two pieces do not meet smoothly, or where
+something of the picked edges is left.
+
 ### 3.2 Corners
 
 One class, `SmBlendCorner`, classifies every blended vertex once and builds one of these events. It

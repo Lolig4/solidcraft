@@ -143,6 +143,7 @@ mod past_voids;
 mod resize;
 mod rim_cone;
 mod rim_round;
+mod rolls_on;
 mod room;
 mod round_into_wall;
 mod sized_cut;
@@ -4194,10 +4195,25 @@ fn blend_impl_tried(
     } else {
         None
     };
+    // (not upstream) a convex round of an edge whose end one of its faces passes smoothly into an
+    // earlier round's cylinder, in a cusp of the end's face: what its ball takes off rolling on
+    // over the cylinder, planned on the body as it is now and taken off once the round is made
+    // ([`rolls_on::trim`]). Both on a copy, as above
+    let rolls_on = if kind == Blend::Round
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && edge_turns.is_empty()
+        && !any_swept(options.turn, edge_turns)
+    {
+        rolls_on::plan(body, order, edges, sizes)?
+    } else {
+        None
+    };
     let given = body;
-    let (body, order) = match &past_flats {
-        Some(planned) => (&planned.body, planned.order.as_ref()),
-        None => (body, order),
+    let (body, order) = match (&past_flats, &rolls_on) {
+        (Some(planned), _) => (&planned.body, planned.order.as_ref()),
+        (None, Some(planned)) => (&planned.body, planned.order.as_ref()),
+        (None, None) => (body, order),
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_without_knot_stops(|| {
@@ -4404,6 +4420,24 @@ fn blend_impl_tried(
         }
         made => made,
     };
+    if let (Ok(blended), Some(planned)) = (&made, &rolls_on) {
+        let failed = crate::session::failed_so_far();
+        let made = match crate::attempts::run_opt("ops.blend.rolls_on_past_ends", || {
+            rolls_on::trim(planned, blended, options)
+        }) {
+            Ok(Some(trimmed)) => trimmed,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            // the round as it was made
+            Ok(None) | Err(_) => {
+                crate::session::failure_back(failed);
+                blended.clone()
+            }
+        };
+        planned.install(given)?;
+        return Ok(made);
+    }
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -6850,6 +6884,33 @@ fn blend_routes(
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
                     past_opening::round_past_opening(body, order, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // a convex round over a vertex an earlier round's cylinder comes to a point at,
+            // between two of its edges: no section of theirs stands on the cylinder, so the
+            // ball's way over it is built apart ([`rolls_on::round_over_pinches`])
+            if in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+            {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.round_over_pinches", || {
+                    rolls_on::round_over_pinches(body, order, edges, &each, options, split)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {

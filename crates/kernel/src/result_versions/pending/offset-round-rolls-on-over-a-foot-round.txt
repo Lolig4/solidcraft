@@ -1,0 +1,1 @@
+offset: a round put back by Move or Offset Faces whose edge ends beside an earlier round of the foot, cut off by a slanting face, rolls on over that round, as Fillet does, where it ended in a flat step
