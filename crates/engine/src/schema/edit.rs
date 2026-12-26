@@ -1172,8 +1172,8 @@ fn edge_refs_schema(_: &mut SchemaGenerator) -> Schema {
         "type": "array",
         "items": {
             "type": "object",
-            "description": "The edge's direction (zero for a curved edge), and the corners of its body's bounding box then.",
-            "properties": {"dir": point, "min": point, "max": point},
+            "description": "The edge's direction (zero for a curved edge), the corners of its body's bounding box then, and the faces merged into each of the edge's two faces then (left out when none were).",
+            "properties": {"dir": point, "min": point, "max": point, "merged": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "minItems": 2, "maxItems": 2}},
             "required": ["dir", "min", "max"]
         }
     })

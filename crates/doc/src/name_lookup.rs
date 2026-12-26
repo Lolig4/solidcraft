@@ -23,7 +23,7 @@
 //! (`F4:bore:side:1`): see [`locate_thread_face_on_body`] (#16602).
 
 use std::borrow::{Borrow, Cow};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -586,6 +586,79 @@ fn recover_edge_of_merged_face(b: &ModelBody, name: &str, near: Vec3) -> Option<
     let mut between = (0..topology.edge_count()).filter(|&e| topology.edge_face_pair(e).is_some_and(|[p, q]| fits(p, q) || fits(q, p)));
     let edge = between.next().filter(|_| between.next().is_none())?;
     (exact_edge_through(b, near) == Some(edge)).then_some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// The names of the faces merged into each of the two faces edge `edge` of body `b` lies between, in
+/// the order of the edge's name (a coplanar join makes one face of several). A blend saves them with
+/// its pick: an edit can part the merged face, and the edge then goes on beside another of them.
+/// Only names no other face of the body answers to, so nothing but this edge is meant today; none
+/// of a face worked out from geometry, whose merged faces are not recorded.
+pub(crate) fn merged_beside(b: &ModelBody, edge: usize) -> [Vec<String>; 2] {
+    if b.body.is_mesh() {
+        return Default::default();
+    }
+    let Some([p, q]) = b.body.topology().edge_face_pair(edge) else { return Default::default() };
+    let faces = naming::names(b);
+    let (mut p, mut q) = (p as usize, q as usize);
+    if faces.faces.get(p) > faces.faces.get(q) {
+        std::mem::swap(&mut p, &mut q);
+    }
+    [p, q].map(|f| {
+        let Some(info) = faces.info.get(f).filter(|i| i.verified || i.rooted) else { return Vec::new() };
+        let elsewhere = |n: &str| (0..faces.faces.len()).any(|g| g != f && crate::history_names::matches(&faces, g, n).is_some_and(exactly));
+        info.synonyms.iter().chain(&info.aliases).filter(|n| !elsewhere(n)).cloned().collect()
+    })
+}
+
+/// The parts of a saved edge that faces once merged into one of its own border now.
+#[derive(Debug, Default)]
+pub(crate) struct EdgeParts {
+    /// One edge for each pair of the faces, none of them between the two faces the name gives.
+    pub edges: Vec<EdgeHit>,
+    /// Two of the faces meet in several edges, so which of those are parts of the edge is not known.
+    pub unclear: bool,
+}
+
+/// The parts of the edge saved as `name` that lie on body `b` beside the faces `merged` into its two
+/// faces when it was picked ([`merged_beside`]). Each lies between two faces that answer exactly to
+/// a recorded name each, one for either side of the edge; how near an edge is to the pick plays no
+/// part. A numbered name was one of several edges between its faces: which of them went on beside
+/// which merged face was not saved, so no part of it is known.
+pub(crate) fn parts_by_merged_faces(b: &ModelBody, name: &str, merged: &[Vec<String>; 2]) -> EdgeParts {
+    let whole = strip_edge_number(name);
+    let split = split_top_level_bars(whole);
+    let ([x, y], false) = (split.as_slice(), b.body.is_mesh()) else { return EdgeParts::default() };
+    let faces = naming::names(b);
+    // The names each side of the edge goes by, the saved one first, and the faces that answer to them.
+    let [xs, ys] = [(x, &merged[0]), (y, &merged[1])].map(|(own, others)| -> Vec<Option<usize>> {
+        let read: Vec<(&str, Option<crate::persistent_name::FaceName>)> =
+            std::iter::once(*own).chain(others.iter().map(String::as_str)).map(|n| (n, crate::persistent_name::FaceName::parse(n).ok())).collect();
+        (0..faces.faces.len())
+            .map(|f| read.iter().position(|(n, r)| crate::history_names::matches_read(&faces, f, n, r.as_ref()).is_some_and(exactly)))
+            .collect()
+    });
+    let at = |side: &[Option<usize>], f: u32| side.get(f as usize).copied().flatten();
+    let topology = b.body.topology();
+    let mut found: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for e in 0..topology.edge_count() {
+        let Some([p, q]) = topology.edge_face_pair(e) else { continue };
+        let pair = at(&xs, p).zip(at(&ys, q)).or_else(|| at(&xs, q).zip(at(&ys, p)));
+        if let Some(pair) = pair.filter(|pair| *pair != (0, 0)) {
+            found.entry(pair).or_default().push(e);
+        }
+    }
+    let numbered = whole.len() != name.len();
+    let mut parts = EdgeParts::default();
+    for edges in found.into_values() {
+        match edges.as_slice() {
+            &[edge] if !numbered => match solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten() {
+                Some(point) => parts.edges.push(EdgeHit { edge, point, verified: true, on_point: false }),
+                None => parts.unclear = true,
+            },
+            _ => parts.unclear = true,
+        }
+    }
+    parts
 }
 
 /// The number of face `name` names on body `b` by position (`<body>:face:<k>`): a body past the

@@ -523,6 +523,10 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     for (id, faces, edges) in features {
         if let Some(f) = d.features.iter_mut().find(|f| f.id == id) {
             f.face_names = faces;
+            // The linked body has no merged faces under the names saved with an edge.
+            for (r, _) in f.edge_refs.iter_mut().zip(f.edge_names.iter().zip(&edges)).filter(|(_, (was, now))| was != now) {
+                r.merged = Default::default();
+            }
             f.edge_names = edges;
         }
     }
