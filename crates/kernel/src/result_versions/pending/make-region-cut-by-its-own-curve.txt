@@ -1,0 +1,1 @@
+make: an extrude of a region that one of its own curves cuts after an edit keeps every piece of it, where it took the largest one alone
