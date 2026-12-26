@@ -171,6 +171,8 @@ mod rebuild_within;
 mod relief;
 #[path = "../rib_tip_rounds.rs"]
 mod rib_tip_rounds;
+#[path = "../round_as_wide_as_its_corner.rs"]
+mod round_as_wide_as_its_corner;
 #[path = "../round_end_across_a_smooth_run.rs"]
 mod round_end_across_a_smooth_run;
 #[path = "../round_ending_at_a_slight_bend.rs"]

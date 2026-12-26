@@ -46,6 +46,7 @@ use crate::blend::edge_support::{
     LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
+use crate::blend::fillet_exact::contact_under_a_collapsed_offset;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
@@ -988,6 +989,31 @@ pub(super) fn contact_at(
         }
     }
     offset.base_point_extending_for_call(k, at)
+}
+
+/// The contact of `section`, the ball's at the point `on_edge` of the filleted edge, on rail
+/// `rail`: the section's own, but where the ball is as wide as the face is round, so its centre
+/// does not tell where on the face it touches, the point toward the edge
+/// ([`contact_under_a_collapsed_offset`]).
+///
+/// # Errors
+/// Those of the evaluations and the drops.
+fn section_contact(
+    k: &Kernel,
+    solver: &mut SolverObject,
+    rail: usize,
+    section: &TsectPnt,
+    on_edge: Point3,
+    tolerance: f64,
+) -> Result<Point2> {
+    let uv = section.uv_pos(side_of(rail));
+    let centre = crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
+    let Some(slot) = solver.base().surface(rail)? else {
+        return Ok(uv);
+    };
+    let turned =
+        contact_under_a_collapsed_offset(k, &slot.surface.surface, centre, on_edge, tolerance)?;
+    Ok(turned.unwrap_or(uv))
 }
 
 /// Whether an end section's contact `uv` on rail `rail`, rolled onto `face`, lies off the face
@@ -2021,14 +2047,16 @@ fn sides_wholly_off(
             past_a_wall = true;
             super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
         };
+        let on_edge = curve.evaluate_point(k, t)?;
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
             if *off_face {
+                let uv = section_contact(k, solver, rail, &section, on_edge, tolerance)?;
                 let on: &mut Brep = if onto.get(rail) == Some(&true) {
                     copy_of(&mut copy, target)?
                 } else {
                     &mut *target
                 };
-                let cl = classify(k, on, face, section.uv_pos(side_of(rail)), tolerance)?;
+                let cl = classify(k, on, face, uv, tolerance)?;
                 // an end's contact on the face's edge onto a face beyond: the edge split where
                 // the contact crosses a tangent seam ([`crate::blend::contact_crossings`])
                 let at_end = index == 0 || index == last;
@@ -2042,7 +2070,7 @@ fn sides_wholly_off(
                         inputs,
                         rail,
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
-                        section.uv_pos(side_of(rail)),
+                        uv,
                     )?;
                 *off_face = off(cl) || on_far_edge;
             }
