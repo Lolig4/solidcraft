@@ -715,6 +715,29 @@ fn quoted(ids: &[String]) -> String {
     ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ")
 }
 
+/// The one region of `loops`, found from the `stored` curves of a saved loop alone, when some of
+/// them no longer run round it but across its inside. Two curves that lay on each other along the
+/// loop (a drawn line over a projected edge) were both named by it; once an edit parts them, one
+/// still closes the loop and the other cuts the region it bounds. `None` when the stored curves
+/// bound no region or several, or when one that left the loop is not a line or does not run
+/// inside the region: then it bounded the picked region from elsewhere.
+fn loop_with_curves_inside<'a>(
+    sketch: &solidcraft_sketch::Sketch,
+    loops: &'a [solidcraft_sketch::Profile],
+    stored: &BTreeSet<&str>,
+) -> Option<&'a solidcraft_sketch::Profile> {
+    let [found] = loops else { return None };
+    let around: BTreeSet<&str> = found.outer_curves.iter().map(String::as_str).collect();
+    let inside = |id: &&str| {
+        let line = sketch.curves.iter().find(|curve| curve.id == *id).and_then(|curve| match curve.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => Some((sketch.point(a)?, sketch.point(b)?)),
+            _ => None,
+        });
+        line.is_some_and(|(a, b)| found.region.contains((a + b) * 0.5))
+    };
+    stored.difference(&around).all(inside).then_some(found)
+}
+
 /// The profiles that best stand for an ordinary curve loop `curves` (the outer loop of a profile
 /// when it was picked) that no longer bounds any profile exactly, with a note saying what changed.
 /// `None` when nothing plausibly matches.
@@ -722,8 +745,9 @@ fn quoted(ids: &[String]) -> String {
 /// 1. All of its curves are still there and still close a loop on their own, but other curves
 ///    now cut the region inside: the pieces inside that loop that join up with it
 ///    ([`joined_pieces`]: a piece bounded only by new curves too), whose union is the region that
-///    was picked (islands inside it stay holes, as they were). A piece inside one of the picked
-///    profile's `holes` stays out too ([`without_holes`]).
+///    was picked (islands inside it stay holes, as they were). So too when the curve that cuts it
+///    is one of its own, which lay on another one of them before ([`loop_with_curves_inside`]).
+///    A piece inside one of the picked profile's `holes` stays out too ([`without_holes`]).
 /// 2. Otherwise the profile whose outer loop shares the most of its curves, at least half of
 ///    them; a tie goes to the one with the fewest curves the loop did not have, and a tie left
 ///    after that is not guessed.
@@ -765,9 +789,8 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], holes: &[&Vec<String>]) -
     // 1. The loop alone still closes: take the pieces of the region it bounds.
     if stored.iter().all(|id| drawn(id)) {
         let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
-        if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
-            && let Some(region) = loops.get(index).map(|profile| &profile.region)
-        {
+        let whole = solidcraft_sketch::profile_by_curves(&loops, curves).ok().and_then(|index| loops.get(index));
+        if let Some(region) = whole.or_else(|| loop_with_curves_inside(sketch, &loops, &stored)).map(|profile| &profile.region) {
             let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
             let (pieces, left_out) = without_holes(ss, pieces, holes);
             if !pieces.is_empty() {
@@ -2598,6 +2621,50 @@ mod tests {
             holes: Vec::new(),
         };
         assert!(crate::select_profiles(&whole, &few).is_err());
+    }
+
+    /// The right side of the 10 x 10 square is drawn twice: `b`, and `over` on top of the lower
+    /// 8 mm of it. Then `b` leans out by 2 at the top, and `over` cuts the region along with the
+    /// drawn line `top` at y = 8. Both pieces stay picked.
+    #[test]
+    fn a_loop_cut_by_a_curve_that_lay_on_it_keeps_all_its_pieces() {
+        let square = |lean: f64, over: [f64; 4]| {
+            let mut sketch = Sketch::new();
+            let corners = [Vec2::new(0., 0.), Vec2::new(10., 0.), Vec2::new(10. + lean, 10.), Vec2::new(0., 10.)];
+            let points: Vec<_> = corners.iter().map(|corner| sketch.add_point(*corner, None).unwrap()).collect();
+            for (index, id) in ["a", "b", "c", "d"].iter().enumerate() {
+                sketch.add_line_pts(points[index], points[(index + 1) % 4], Some(id)).unwrap();
+            }
+            for (id, [x0, y0, x1, y1]) in [("over", over), ("top", [10., 8., 14., 8.])] {
+                let p = sketch.add_point(Vec2::new(x0, y0), None).unwrap();
+                let q = sketch.add_point(Vec2::new(x1, y1), None).unwrap();
+                sketch.add_line_pts(p, q, Some(id)).unwrap();
+            }
+            let report = solve(&mut sketch);
+            let profiles = find_profiles(&sketch);
+            SolvedSketch {
+                feature: 1,
+                name: "S".into(),
+                plane: Plane::XY,
+                sketch,
+                report,
+                profiles,
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        let picked =
+            ProfileSel::Curves { loops: vec![["a", "b", "c", "d", "over"].map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new() };
+        let on = [10., 0., 10., 8.];
+        let leaning = square(2., on);
+        assert_eq!(leaning.profiles.len(), 2);
+        assert!((built_area(&leaning, &picked) - 110.).abs() < 1e-9, "{}", built_area(&leaning, &picked));
+        assert!(profile_selection_indices(&leaning, &picked).is_err(), "a command's pick stays exact");
+        // A curve that went outside the loop does not cut it: the rule for a changed loop holds.
+        let away = square(0., [13., 0., 13., 7.]);
+        let (indices, notes) = profile_selection_indices_lenient(&away, &picked).unwrap();
+        assert_eq!(indices.len(), 1);
+        assert!(notes[0].contains("no longer on it"), "{notes:?}");
     }
 
     #[test]
