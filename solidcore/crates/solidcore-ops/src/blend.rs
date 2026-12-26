@@ -92,7 +92,7 @@ use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
 use solidcore::blend::round_room::rounds_cross;
-use solidcore::blend::rounds_run_into::rounds_run_into;
+use solidcore::blend::rounds_run_into::{rounds_run_into, rounds_share_corner};
 use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
     watching_seams_to_clear, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
@@ -3167,6 +3167,39 @@ fn overflow_first(
             copy => copy.ok().map(|copy| (copy, k.blend_face_log.clone())),
         }
     };
+    // a corner whose rounds would be split between the two passes: all in one pass, which has its
+    // ball. Failing to tell is none, a cancel aside
+    let shared = match rounds_share_corner(k, &mut fresh, &again, sizes, &goes_first) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        shared => shared.unwrap_or(false),
+    };
+    if shared {
+        let whole = match brep_copy(k, &fresh) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            copy => copy.ok(),
+        };
+        if let Some(whole) = whole {
+            let (log, note, noted) = (
+                k.blend_face_log.clone(),
+                crate::session::note(),
+                trim.noted(),
+            );
+            let all = (edges, sizes, edge_turns);
+            match crate::attempts::run_nested("ops.blend.corner_as_one", || {
+                chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)
+            })? {
+                Ok(Some(made)) => {
+                    dropped.fill(false);
+                    return Ok(Ok(made));
+                }
+                Ok(None) => {}
+                Err(e) => return Ok(Err(e)),
+            }
+            k.blend_face_log = log;
+            crate::session::note_back(note);
+            trim.note_back(noted);
+        }
+    }
     let lead_pass = together(
         &lead,
         section(&lead_sizes),

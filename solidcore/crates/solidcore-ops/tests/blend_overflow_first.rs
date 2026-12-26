@@ -26,6 +26,7 @@ use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::loopuse;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::Vec3;
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{blend, session, Blend, Body, CheckLevel, Corners};
 
 const PLATE: &[u8] =
@@ -749,4 +750,88 @@ fn both_pieces_of_an_edge_a_leaning_slot_cuts_are_rounded_together() {
             "{deg} degrees, r {r}, {picks:?}: {v}, want {want}"
         );
     }
+}
+
+/// A block 5 deep and 16 high whose left part, `wide`, is `step` higher, its front
+/// one face over both parts.
+fn stepped(wide: f64, step: f64) -> Body {
+    let at = [
+        [0.0, 0.0],
+        [wide + 6.0, 0.0],
+        [wide + 6.0, 16.0],
+        [wide, 16.0],
+        [wide, 16.0 + step],
+        [0.0, 16.0 + step],
+    ];
+    let profile: Vec<Curve> = (0..at.len())
+        .map(|i| {
+            let (a, b) = (at[i], at[(i + 1) % at.len()]);
+            Curve::Line {
+                start: [a[0], 0.0, a[1]],
+                end: [b[0], 0.0, b[1]],
+            }
+        })
+        .collect();
+    extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        5.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// Three equal rounds meet at the outer corner of a block's raised part, and the one along the
+/// step is wider than the step is high: it runs past the step's foot, so it would go first. The
+/// corner's ball lies in all three rounds, so they are built together, whichever is asked first,
+/// as they are beside a step higher than the radius: the ball's corner, and the three rounds from
+/// it to their edges' other ends.
+#[test]
+fn three_rounds_meet_in_their_ball_beside_a_step_lower_than_their_radius() {
+    fixes();
+    let pi = std::f64::consts::PI;
+    let mut wrong = Vec::new();
+    for (wide, step, radius) in [
+        (2.0, 0.5, 1.0),
+        (2.1, 0.5, 1.0),
+        (4.0, 0.5, 1.0),
+        (4.0, 0.8, 1.5),
+        (2.0, 1.2, 1.0),
+    ] {
+        let along = [
+            ([0.0, 5.0, 8.0], 16.0 + step),
+            ([wide / 2.0, 5.0, 16.0 + step], wide),
+            ([0.0, 2.5, 16.0 + step], 5.0),
+        ];
+        let rest: f64 = along.iter().map(|(_, length)| length - radius).sum();
+        let taken = radius.powi(3) * (1.0 - pi / 6.0) + radius * radius * (1.0 - pi / 4.0) * rest;
+        for turned in 0..3 {
+            let mut body = stepped(wide, step);
+            let want = body.volume(1e-10).unwrap() - taken;
+            let mut at = along.map(|(p, _)| p);
+            at.rotate_left(turned);
+            let edges = edges_at(&body.to_smb(false).unwrap(), &at);
+            let made = blend(
+                &mut body,
+                Blend::Round,
+                &edges,
+                &[radius; 3],
+                &[],
+                Corners::Filled,
+            );
+            let volume = body.volume(1e-10).unwrap();
+            let ok = made.is_ok()
+                && body.check(CheckLevel::All).unwrap().is_valid()
+                && (volume - want).abs() < 1e-6 * taken;
+            if !ok {
+                let made = made.map(|_| ());
+                wrong.push(format!(
+                    "{wide} {step} {radius} {turned}: {made:?}, {volume} for {want}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

@@ -9,11 +9,12 @@ use std::collections::HashSet;
 
 use crate::blend::blend_refusal::chains_among;
 use crate::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
 /// The picks (by their places in `edges`) that do not go first and that a round going first runs on
 /// into tangentially ([`chains_among`]), no smaller than it, along other faces (#37198). A round
@@ -90,4 +91,54 @@ fn same_round_run_on(k: &Kernel, body: &Brep, a: EdgeId, b: EdgeId) -> Result<bo
         (Some(a), Some(b)) => a.cross(b).length() <= BAND_CHAIN_TANGENCY,
         _ => false,
     })
+}
+
+/// Whether three of the rounds meet at a corner of the body that is theirs alone (a vertex of
+/// three edges, all asked, of one size and convexity), one or two of them going first. The ball
+/// that touches the corner's three faces lies in all three rounds, and closes the corner only
+/// where they are built together: a round going first is carried on past the vertex, and what it
+/// leaves of the corner is no longer one.
+///
+/// # Errors
+/// Those of the topology lookups.
+pub fn rounds_share_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+    goes_first: &[bool],
+) -> Result<bool> {
+    for (&lead, &first) in edges.iter().zip(goes_first) {
+        if !first {
+            continue;
+        }
+        for v in edge::vertices(b, lead, None)?.into_iter().flatten() {
+            let around: HashSet<EdgeId> = vertex::edges(b, v, None)?.into_iter().collect();
+            let mut met = Vec::new();
+            for ((&e, &size), &first) in edges.iter().zip(sizes).zip(goes_first) {
+                if around.contains(&e) {
+                    met.push((e, size, first));
+                }
+            }
+            let [(a, size, first), rest @ ..] = met.as_slice() else {
+                continue;
+            };
+            if around.len() != 3
+                || met.len() != 3
+                || rest.iter().any(|(_, s, _)| s != size)
+                || rest.iter().all(|(_, _, f)| f == first)
+            {
+                continue;
+            }
+            let concave = is_concave_edge(k, b, *a)?;
+            let mut alike = true;
+            for (e, _, _) in rest {
+                alike &= is_concave_edge(k, b, *e)? == concave;
+            }
+            if alike {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
