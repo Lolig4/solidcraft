@@ -101,6 +101,8 @@ mod failure_code;
 mod fast_tangency;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
+#[path = "../flat_sheet_with_a_narrow_tongue.rs"]
+mod flat_sheet_with_a_narrow_tongue;
 #[path = "../heal.rs"]
 mod heal;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]

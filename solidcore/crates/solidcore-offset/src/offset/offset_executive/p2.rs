@@ -6963,9 +6963,12 @@ fn shell_difference_with(
 /// closes), and then the one pass alone loses the body. So when the offset is to be a
 /// solid and the pass leaves it not closed and manifold:
 /// - if the pass closes no finite region (nothing would survive `MakeManifold`), the
-///   stitch widens, as upstream's. A B-rep without an infinite region counts as closing
-///   none: with no outside to tell a region from, `MakeManifold` keeps nothing as a
-///   region's boundary, as when no region is closed;
+///   stitch widens, as upstream's, where a trial on a copy shows that this closes one. A
+///   sheet's offset with its side walls stays open along the sheet itself, which is
+///   merged in later, however far the stitch widens: that would only weld the corners of
+///   a narrow part of the sheet into one. A B-rep without an infinite region counts as
+///   closing none: with no outside to tell a region from, `MakeManifold` keeps nothing as
+///   a region's boundary, as when no region is closed;
 /// - otherwise the widening is tried on copies ([`Brep::clone_for_trial`]: face
 ///   surface cache slots of their own), with the kernel context's callbacks lent out
 ///   ([`crate::geom::context::Context::take_notify_lease`]) so that no application sees
@@ -7011,12 +7014,14 @@ pub(crate) fn stitch_merged_offset(
     if !to_be_solid || brep_is_closed_manifold(result)? {
         return Ok(());
     }
-    let infinite = result.infinite_region();
-    let closes_a_region = bp1::regions(result, None)?
-        .into_iter()
-        .any(|region| infinite.is_some_and(|outside| region != outside));
-    if !closes_a_region {
+    if !closes_a_region(result)? {
         // nothing would survive `MakeManifold`: the body's own seams are open
+        let lease = kernel.context.take_notify_lease()?;
+        let closes = widening_closes_a_region(kernel, result);
+        kernel.context.restore_notify_lease(lease)?;
+        if !closes? {
+            return Ok(());
+        }
         return crate::error::ignore_status(stitch::stitch_into_solid(kernel, result));
     }
     let lease = kernel.context.take_notify_lease()?;
@@ -7044,6 +7049,21 @@ pub(crate) fn stitch_merged_offset(
         ));
     }
     Ok(())
+}
+
+/// Whether `b` has a finite region (none without an infinite region to tell it from).
+fn closes_a_region(b: &Brep) -> Result<bool> {
+    let infinite = b.infinite_region();
+    Ok(bp1::regions(b, None)?
+        .into_iter()
+        .any(|region| infinite.is_some_and(|outside| region != outside)))
+}
+
+/// Whether widening the stitch of `b`, tried on a copy, closes a finite region.
+fn widening_closes_a_region(kernel: &mut Kernel, b: &Brep) -> Result<bool> {
+    let mut widened = b.clone_for_trial()?;
+    crate::error::ignore_status(stitch::stitch_into_solid(kernel, &mut widened))?;
+    closes_a_region(&widened)
 }
 
 /// The topology a widening stitch left: what [`stitch_merged_offset`] compares its
