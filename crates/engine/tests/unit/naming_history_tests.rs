@@ -2309,11 +2309,7 @@ fn round_on_the_rim_of_a_numbered_piece(hole: f64) -> Session {
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": up, "radius": 20, "height": 10, "body_name": "Disc"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, -30, 12], "axis": [0, 1, 0], "radius": 8, "height": 60, "operation": "cut", "name": "Trough"}));
     run(&mut s, "solid.cylinder", json!({"base": [14, 0, 5], "axis": up, "radius": hole, "height": 20, "operation": "cut", "name": "Hole"}));
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"base": on_rim(35.0, 5.0), "axis": up, "radius": 2, "height": 20, "operation": "cut", "name": "Notch"}),
-    );
+    run(&mut s, "solid.cylinder", json!({"base": on_rim(35.0, 5.0), "axis": up, "radius": 2, "height": 20, "operation": "cut", "name": "Notch"}));
     run(&mut s, "solid.fillet", json!({"edges": [on_rim(55.0, 10.0)], "radius": 0.5, "tangent_chain": false, "name": "Round"}));
     s
 }
@@ -3978,4 +3974,45 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
     rim["edges"] = json!([[27, 15, 6], [33, 15, 6]]);
     assert!(reselect(&reopen(&saved), "Rim").is_some());
+}
+
+/// A round of an edge that an edit takes away is made on the edge that takes its place, with a
+/// note. It is still the round the fillet was asked for: a Delete Face that removes it, saved with
+/// the first edge's name in it, finds it there, and again on the first edge when the edit is undone.
+#[test]
+fn a_round_moved_to_the_edge_in_place_of_its_own_answers_to_the_name_it_was_saved_by() {
+    let mut s = crate::session();
+    s.set_validation(solidcraft_kernel::Validation::EachStep);
+    run(&mut s, "parameters.add", json!({"name": "step", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [60, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": "step", "operation": "join", "name": "Beside"}));
+    // The two tops are one face, named after the block's: the edge at x = 0 is that face's.
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 2, "name": "Round"}));
+    let (block, beside, round) = (id(&s, "Block"), id(&s, "Beside"), id(&s, "Round"));
+    let made = names(&s, "Body1").into_iter().find(|(n, _)| n.starts_with(&format!("F{round}:blend("))).unwrap().0;
+    assert!(made.contains(&format!("F{block}:top")) && made.contains(&format!("F{beside}:side:")), "{made}");
+    let h = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "face.delete", json!({"faces": [[2.0 - h, 15, 8.0 + h]], "name": "Sharp"}));
+    let whole = |step: f64| 40.0 * 30.0 * 10.0 + 20.0 * 30.0 * step;
+    assert!(error(&s, "Sharp").is_none() && has_volume(&s, "Body1", whole(10.0)));
+    for step in [11.0, 10.0, 9.0, 10.0] {
+        change(&mut s, "step", &format!("{step} mm"));
+        assert_eq!(warning(&s, "Round").is_some(), step != 10.0, "step {step}: {:?}", warning(&s, "Round"));
+        for name in ["Round", "Sharp"] {
+            assert_eq!(error(&s, name), None, "step {step}: {name}");
+        }
+        assert!(has_volume(&s, "Body1", whole(step)), "step {step}: {}", volume_of(&s, "Body1"));
+    }
+    // The round is named after the edge it is on, and answers to the first edge's name besides.
+    change(&mut s, "step", "11 mm");
+    let sharp = s.doc.features.iter().position(|f| f.name == "Sharp").unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": sharp}));
+    let on = names(&s, "Body1").into_iter().find(|(n, _)| n.starts_with(&format!("F{round}:blend("))).unwrap().0;
+    assert!(on.contains(&format!("F{beside}:top")) && !on.contains(&format!("F{block}:top")), "{on}");
 }

@@ -200,6 +200,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
+    let named = rounds_of_replaced_edges(named, lineage, fid);
     let named = pushed_faces(named, o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
@@ -327,6 +328,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named = rounds_of_replaced_edges(named, lineage, fid);
     let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
@@ -1073,6 +1075,21 @@ fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, 
     let link = link.filter(|id| links.iter().any(|l| l == id))?;
     let link = sketch.links.iter().find(|l| l.id == link).filter(|l| l.auto_face && !l.lost)?;
     start.then_some((far?, link))
+}
+
+/// `named` with the round of each edge the feature blended in place of a picked one that is gone
+/// ([`Lineage::replaced`]) answering to the round of the picked edge too: a later reference to
+/// that round, saved while the picked edge was there, finds the one round made for it.
+fn rounds_of_replaced_edges(mut named: Vec<Named>, lineage: &Lineage, fid: u64) -> Vec<Named> {
+    for (edge, stored) in &lineage.replaced {
+        let mut made =
+            lineage.history.faces.iter().zip(&mut named).filter(|(face, _)| face.origins == [FaceOrigin::Edge { operand: 0, edge: *edge }]);
+        // One round of the edge, or its faces can't be told apart by that name.
+        if let (Some((_, round)), None) = (made.next(), made.next()) {
+            round.synonyms.push(format!("F{fid}:blend({stored})"));
+        }
+    }
+    named
 }
 
 /// A face's name from what it came from; `None` when an origin cannot be named exactly.
