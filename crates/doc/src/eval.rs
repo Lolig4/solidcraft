@@ -20806,6 +20806,9 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) lost: Vec<usize>,
     /// The picks (index in `edges`) that lie on no edge and took the nearest one by distance alone.
     pub(crate) by_proximity: Vec<usize>,
+    /// The edges (indices in the body) that took the place of picked ones that are gone, each with
+    /// the saved name of the picked one.
+    pub(crate) replaced: Vec<(usize, String)>,
 }
 
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
@@ -20841,7 +20844,16 @@ pub(crate) fn blend_edges_on(
         let by_proximity = near.iter().filter_map(|k| idx.get(*k).copied()).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
         let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
-        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost, by_proximity });
+        return Ok(ResolvedBlendEdges {
+            points,
+            warning,
+            suppressed_makers: Vec::new(),
+            suppressed_count: 0,
+            unnamed_lost,
+            lost,
+            by_proximity,
+            replaced: Vec::new(),
+        });
     }
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
@@ -20852,6 +20864,7 @@ pub(crate) fn blend_edges_on(
     // The edges lost names were moved to (see `replaced_blend_edge`), and what each name finds,
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
+    let mut in_place: Vec<(usize, String)> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
     for &i in idx {
         let p = pick(i);
@@ -20933,6 +20946,7 @@ pub(crate) fn blend_edges_on(
                 // Both faces are still there but no longer meet: the edge that took its place.
                 if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name) {
                     replaced.push(hit.edge);
+                    in_place.push((hit.edge, stored.clone()));
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
                     continue;
@@ -20969,7 +20983,7 @@ pub(crate) fn blend_edges_on(
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
+    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity, replaced: in_place })
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
@@ -42071,6 +42085,8 @@ fn eval_feature_kind(
                 _ => false,
             };
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
+            // The edges blended in place of picked ones that are gone, by body.
+            let mut replaced: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
             // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
             // point on the edge it went to).
             let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
@@ -42116,6 +42132,9 @@ fn eval_feature_kind(
                 resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
                 found_picks.extend(res.points.iter().map(|&(i, q)| (*ti, i, q)));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
+                if !res.replaced.is_empty() {
+                    replaced.insert(*ti, res.replaced);
+                }
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
             // boundary edges. Use the current exact topology after persistent face replay.
@@ -42303,8 +42322,14 @@ fn eval_feature_kind(
             if !tapered_all.is_empty() {
                 st.tapered.insert(f.id, tapered_all);
             }
-            for (ti, nb) in blended {
+            for (ti, mut nb) in blended {
                 if let Some(slot) = st.bodies.get_mut(ti) {
+                    // The edges are indices of that body, not of a step on the way to the blend.
+                    if let (Some(edges), Some(lineage)) = (replaced.remove(&ti), nb.lineage.as_mut())
+                        && matches!(lineage.operands[..], [ref op] if matches!(op.as_ref(), crate::lineage::Operand::Body(_)))
+                    {
+                        lineage.replaced = edges;
+                    }
                     let (name, feat) = (slot.name.clone(), slot.feature);
                     *slot = ModelBody::traced_new(name, nb, feat);
                 }
