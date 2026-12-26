@@ -1241,6 +1241,62 @@ fn offset_collapses_by_definition(
     }
 }
 
+/// Not the fork's: where a ball about `centre` touches the face of `offset` in the section
+/// through `on_edge`, a point of the filleted edge, when the face's offset by the ball
+/// collapses there ([`offset_collapses_by_definition`]); `None` where it does not collapse, or
+/// is no line, point or circle.
+///
+/// A ball as wide as the face is round touches it along a whole arc about its axis, its centre
+/// or its tube's circle, so the ball's centre does not tell the contact on the face: the solve
+/// of the section returns whichever angle its rounding left, on the face or off it. The contact
+/// of the section is the arc's point toward the edge: from the centre, the direction of
+/// `on_edge` square to the line or circle the offset collapses onto (for a sphere, of `on_edge`
+/// itself).
+///
+/// # Errors
+///
+/// Those of the drops and the evaluations.
+pub(crate) fn contact_under_a_collapsed_offset(
+    k: &Kernel,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    centre: Point3,
+    on_edge: Point3,
+    tol: f64,
+) -> Result<Option<Point2>> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let base = offset.base_surface();
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let foot = |p: Point3| -> Result<Option<Point2>> {
+        let dropped = base.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        Ok(dropped.success.then_some(dropped.result_uv))
+    };
+    let Some(uv) = foot(on_edge)? else {
+        return Ok(None);
+    };
+    let (_, n) = point_and_normal(k, base, uv)?;
+    let off = offset.signed_offset_along(k, uv, n)?;
+    if !offset_collapses_by_definition(k, base, uv, off, tol)? {
+        return Ok(None);
+    }
+    let onto = BlendQuadric::from_surface(k, base, uv, tol)?.offset(off, tol);
+    let along = match onto.kind {
+        QuadricKind::Line => onto.dir,
+        QuadricKind::Circle => match onto.dir.cross(centre - onto.point).unitize() {
+            Ok(tangent) => tangent,
+            Err(_) => return Ok(None),
+        },
+        QuadricKind::Point => Vec3::ZERO,
+        _ => return Ok(None),
+    };
+    let toward = on_edge - centre;
+    let toward = toward - along * toward.dot(along);
+    if toward.length() <= tol {
+        return Ok(None);
+    }
+    foot(centre + toward.unitize()? * off.abs())
+}
+
 /// Not the fork's: the radius of the face `surface` at `uv` (on the edge) where the ball, its
 /// centre's signed offset along the face's normal `off`, is wider than the face by the face's
 /// definition, never from a net or from samples: an analytic cylinder, sphere or torus, or a
