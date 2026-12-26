@@ -187,3 +187,40 @@ fn resizing_a_group_does_not_turn_it() {
         }
     }
 }
+
+/// An imported drawing's values differ from their parameters in the last digits, so an edit of one
+/// value solves for the others' last digits too. A rectangle that stands on a wall by its
+/// coordinates alone, dimensioned along the wall, stays on it as near as that difference, whatever
+/// the edited value moves elsewhere.
+#[test]
+fn what_stands_on_a_wall_by_its_place_alone_stays_on_it_beside_a_value_off_in_the_last_digits() {
+    let mut sk = Sketch::new();
+    let (wall, _) = rectangle(&mut sk, v(0.0, 0.0), 80.0, 30.0);
+    let (on, _) = rectangle(&mut sk, v(60.0, 0.0), 10.0, 5.0);
+    let (inside, _) = rectangle(&mut sk, v(10.0, 10.0), 12.0, 8.0);
+    let distance = |sk: &mut Sketch, p: usize, q: usize, value: f64| sk.add_constraint(ConstraintKind::Distance { p, q, value }, None).unwrap();
+    let height = distance(&mut sk, wall[1], wall[2], 30.0);
+    distance(&mut sk, wall[0], wall[1], 80.0);
+    distance(&mut sk, on[0], on[1], 10.0);
+    distance(&mut sk, on[1], wall[1], 10.0);
+    let length = distance(&mut sk, inside[0], inside[1], 12.0);
+    distance(&mut sk, inside[1], inside[2], 8.0);
+    distance(&mut sk, wall[0], inside[0], 200.0_f64.sqrt());
+    assert!(solve(&mut sk).ok());
+    let before: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    let old = sk.driving_values();
+    let last_digits = 1.2e-6;
+    for c in &mut sk.constraints {
+        if c.id == length {
+            c.kind.set_value(12.4);
+        } else if c.id == height {
+            c.kind.set_value(30.0 + last_digits);
+        }
+    }
+    let report = solve_after_value_edit(&mut sk, &old);
+    assert!(report.ok(), "{report:?}");
+    for &p in &on {
+        let off = sk.points[p].pos.y - before[p].y;
+        assert!(off.abs() < 0.05 * last_digits, "point {p} moved by {off:e}");
+    }
+}

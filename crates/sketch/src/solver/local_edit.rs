@@ -331,6 +331,15 @@ pub(super) fn keep_drawing(
         r = max_abs(&system(sk, lay, blocks, &mut settled, false).0);
     }
     columns(col, vars, vars);
+    // What was put back may have to move after all, by a hair: an imported drawing's other values
+    // differ from their parameters in the last digits, and these are solved for too. From there
+    // nothing moves by more than about that difference; the reweighted steps' own state has their
+    // noise on every point, also on those nothing holds.
+    if !(r < ACCEPT) {
+        let (more, got) = lm_in(sk, lay, blocks, vars, &mut settled, col, budget, false);
+        its += more;
+        r = got;
+    }
     if !(r < ACCEPT) {
         settled = found;
         let (more, got) = lm_in(sk, lay, blocks, vars, &mut settled, col, budget, false);
