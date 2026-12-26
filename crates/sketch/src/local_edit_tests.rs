@@ -3,6 +3,7 @@
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
+use crate::group::GroupScale;
 use crate::{ConstraintKind, CurveKind, Sketch, solve, solve_after_value_edit};
 
 fn v(x: f64, y: f64) -> Vec2 {
@@ -143,4 +144,46 @@ fn a_difference_in_the_last_digits_is_no_edit() {
     let before: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     edit(&mut sk, &reach, 10.000002);
     assert!(a.iter().any(|&i| sk.points[i].pos.x - before[i].x < 1.5e-6));
+}
+
+/// A dimension added with a value of its own is no edit of one the drawing was solved for: it is
+/// solved by least squares, each point giving way, so a drawing's steps give the drawing they gave.
+#[test]
+fn a_dimension_added_with_its_value_is_solved_by_least_squares() {
+    let mut sk = Sketch::new();
+    let p = [v(41.0, -20.0), v(41.0, 0.0), v(61.0, -20.0)].map(|at| sk.add_point(at, None).unwrap());
+    let (wall, arm) = (sk.add_line_pts(p[0], p[1], None).unwrap(), sk.add_line_pts(p[0], p[2], None).unwrap());
+    sk.add_constraint(ConstraintKind::Vertical { l: wall }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Horizontal { l: arm }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    let reach = sk.add_constraint(ConstraintKind::Distance { p: p[0], q: p[2], value: 21.5 }, None).unwrap();
+    assert!(solve_after_value_edit(&mut sk, &old).ok());
+    for (i, x) in [(0, 40.5), (1, 40.5), (2, 62.0)] {
+        assert!((sk.points[p[i]].pos.x - x).abs() < 1e-6, "{:?}", sk.points[p[i]].pos);
+    }
+    // The same dimension edited moves its end alone.
+    edit(&mut sk, &reach, 23.0);
+    for (i, x) in [(0, 40.5), (1, 40.5), (2, 63.5)] {
+        assert!((sk.points[p[i]].pos.x - x).abs() < 1e-6, "{:?}", sk.points[p[i]].pos);
+    }
+}
+
+/// A length inside a group of free scale resizes the whole group; nothing in it turns.
+#[test]
+fn resizing_a_group_does_not_turn_it() {
+    for value in [80.0, 47.0, 25.0] {
+        let mut sk = Sketch::new();
+        let (_, sides) = rectangle(&mut sk, v(10.0, 5.0), 40.0, 20.0);
+        let ids: Vec<String> = sides.iter().map(|l| sk.curves[*l].id.clone()).collect();
+        sk.make_group(&ids, GroupScale::Free, None, None).unwrap();
+        let length = sk.add_constraint(ConstraintKind::Length { l: sides[0], value: 40.0 }, None).unwrap();
+        edit(&mut sk, &length, value);
+        for l in 0..sk.curves.len() {
+            let CurveKind::Line { a, b } = sk.curves[l].kind else { continue };
+            let d = sk.points[b].pos - sk.points[a].pos;
+            let turned = d.x.abs().min(d.y.abs()) / d.len();
+            assert!(turned < 5e-9, "{value}: line {l} turned by {turned:e}");
+        }
+    }
 }

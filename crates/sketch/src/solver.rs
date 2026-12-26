@@ -3152,11 +3152,24 @@ pub fn solve_with(sk: &mut Sketch, hold: &Hold, reference: Option<&[Vec2]>, anal
 /// Driving values by constraint id (see [`Sketch::driving_values`]).
 pub type DrivingValues = std::collections::BTreeMap<String, f64>;
 
+/// The value a constraint was solved for before an edit.
+#[derive(Clone, Copy)]
+struct OldValue {
+    value: f64,
+    /// Read off the drawing: the constraint is new, nobody edited a value of it.
+    read: bool,
+}
+
+/// The [`OldValue`]s of the constraints of `sk` in `old`; those missing in `given` were read.
+fn old_values(sk: &Sketch, old: &DrivingValues, given: &DrivingValues) -> Vec<Option<OldValue>> {
+    sk.constraints.iter().map(|c| old.get(&c.id).map(|&value| OldValue { value, read: !given.contains_key(&c.id) })).collect()
+}
+
 /// A value edit solved with `hold` kept where it is: [`solve_with`] from the stored state,
 /// `reference` its positions and `old` its driving values, changing as little of the drawing as
 /// [`solve_after_edit`] does.
 pub fn solve_after_edit_holding(sk: &mut Sketch, hold: &Hold, reference: &[Vec2], old: &DrivingValues) -> SolveReport {
-    let old: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
+    let old = old_values(sk, old, old);
     solve_from(sk, hold, Some(reference), Analysis::StatusOnly, Some(&old), &mut Budget::full())
 }
 
@@ -3211,7 +3224,8 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     // geometry and use that as the value it was edited from: otherwise neither the value's
     // continuation nor the storage-side checks see the edit, and a sketch can turn over (a
     // circle tangent to two lines jumping from inside their angle to outside it, #18364).
-    let mut old = old.clone();
+    let given = old;
+    let mut old = given.clone();
     if sk.constraints.iter().any(|c| !old.contains_key(&c.id)) {
         let mut at_drawn = sk.clone();
         for (p, pos) in at_drawn.points.iter_mut().zip(&drawn) {
@@ -3225,14 +3239,14 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
             }
         }
     }
-    let old_values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
+    let old_values = old_values(sk, &old, given);
     let before = stored.is_none().then(|| sk.clone());
     let mut budget = Budget::full().for_edit(edit_work());
     let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
     let report = if report.keeps_orientation() {
         report
     } else {
-        match before.and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget)) {
+        match before.and_then(|before| solve_in_steps(&before, &old, given, analysis, &mut budget)) {
             Some((stepped, stepped_report)) => {
                 *sk = stepped;
                 stepped_report
@@ -3316,7 +3330,14 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
 /// values a step before still reaches them keeping every turn (the linkage family in
 /// `continuation_tests`). `None` when no try reaches the new values keeping every orientation,
 /// when nothing that can be stepped changed, or when the sketch is not solved for the old values.
-fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budget: &mut Budget) -> Option<(Sketch, SolveReport)> {
+/// The values missing in `given` were read off the drawing ([`OldValue`]).
+fn solve_in_steps(
+    start: &Sketch,
+    old: &DrivingValues,
+    given: &DrivingValues,
+    analysis: Analysis,
+    budget: &mut Budget,
+) -> Option<(Sketch, SolveReport)> {
     let changed: Vec<(usize, f64, f64)> = start
         .constraints
         .iter()
@@ -3348,7 +3369,7 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
                     c.kind.set_value(if k == steps { new } else { was + (new - was) * t });
                 }
             }
-            let from: Vec<Option<f64>> = at.constraints.iter().map(|c| values.get(&c.id).copied()).collect();
+            let from = old_values(&at, &values, given);
             let step_analysis = if k == steps { analysis } else { Analysis::StatusOnly };
             let left_before = budget.numeric_left().unwrap_or(0);
             let mut step = Budget::full().for_edit(left_before);
@@ -3722,7 +3743,7 @@ fn solve_from(
     hold: &Hold,
     reference: Option<&[Vec2]>,
     analysis: Analysis,
-    old_values: Option<&[Option<f64>]>,
+    old_values: Option<&[Option<OldValue>]>,
     budget: &mut Budget,
 ) -> SolveReport {
     solve_sensed(sk, hold, reference, analysis, old_values, budget)
@@ -3740,7 +3761,7 @@ fn solve_from(
     hold: &Hold,
     reference: Option<&[Vec2]>,
     analysis: Analysis,
-    old_values: Option<&[Option<f64>]>,
+    old_values: Option<&[Option<OldValue>]>,
     budget: &mut Budget,
 ) -> SolveReport {
     use crate::construct::switch;
@@ -4344,18 +4365,23 @@ struct ValueEdit {
     changed: Vec<(usize, usize, ConstraintKind, f64)>,
     /// Orientations with the constraints that set them and their sign in the stored state.
     orients: Vec<(Orient, Vec<usize>, Option<f64>)>,
+    /// A value the sketch had is among them, changed by more than [`local_edit::EDITED`]: not
+    /// only constraints added to it.
+    edited: bool,
 }
 
 impl ValueEdit {
     /// The values of `sub` changed against `old` (per constraint), `before` being the stored
     /// state; `None` when nothing changed.
-    fn of(before: &State, sub: &[(Block, Vec<usize>)], old: &[Option<f64>]) -> Option<Self> {
+    fn of(before: &State, sub: &[(Block, Vec<usize>)], old: &[Option<OldValue>]) -> Option<Self> {
+        let mut edited = false;
         let changed: Vec<_> = sub
             .iter()
             .enumerate()
             .filter_map(|(k, (b, _))| {
                 let Block::User(ci, kind) = b else { return None };
-                let (o, n) = (old.get(*ci).copied().flatten()?, kind.value()?);
+                let (OldValue { value: o, read }, n) = (old.get(*ci).copied().flatten()?, kind.value()?);
+                edited |= !read && (n - o).abs() > local_edit::EDITED;
                 (o.is_finite() && n.is_finite() && o != n).then(|| (k, *ci, (*kind).clone(), o))
             })
             .collect();
@@ -4363,7 +4389,7 @@ impl ValueEdit {
             return None;
         }
         let orients = orients(before, sub).into_iter().map(|(o, cs)| (o, cs, reference_orientation(before, o))).collect();
-        Some(ValueEdit { changed, orients })
+        Some(ValueEdit { changed, orients, edited })
     }
 
     /// The stored state is solved for the old values: there is a solved state to continue
@@ -4935,7 +4961,7 @@ fn solve_sensed(
     hold: &Hold,
     reference: Option<&[Vec2]>,
     analysis: Analysis,
-    old_values: Option<&[Option<f64>]>,
+    old_values: Option<&[Option<OldValue>]>,
     budget: &mut Budget,
 ) -> SolveReport {
     let stored: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
@@ -5171,7 +5197,7 @@ fn solve_inner(
     hold: &Hold,
     reference: Option<&[Vec2]>,
     analysis: Analysis,
-    old_values: Option<&[Option<f64>]>,
+    old_values: Option<&[Option<OldValue>]>,
     budget: &mut Budget,
 ) -> SolveReport {
     #[cfg(feature = "solver-profiling")]

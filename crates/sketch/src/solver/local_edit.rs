@@ -11,6 +11,8 @@
 //! subject to the constraints: sums of lengths, not of their squares, so that a few large
 //! changes beat many small ones. It is found from the stored state by iteratively reweighted
 //! least squares; what did not move is then put back exactly and LM settles the rest.
+//!
+//! A dimension added to the drawing with a value of its own is no such edit: LM solves for it.
 
 use super::*;
 
@@ -24,12 +26,15 @@ const PENALTY: f64 = 1e-8;
 const DAMPING: f64 = 1e-2;
 /// The smoothing of the lengths ends at this share of the edit.
 const SMOOTHING: f64 = 1e-3;
+/// The steps settled when the last one moved nothing by more than this share of the edit. Stopped
+/// earlier, a group that changes its size is left turned a little.
+const SETTLED: f64 = 1e-6;
 /// A point that moved less than this share of the edit did not move.
 const STILL: f64 = 3e-2;
 /// A driving value that changed by less than this (mm or radians) was not edited: every load
 /// solves the sketch against its stored values, and an imported drawing's differ from their
 /// parameters in the last digits.
-const EDITED: f64 = 1e-4;
+pub(super) const EDITED: f64 = 1e-4;
 
 /// Two points (`None`: a constant of this solve) whose offset from one another should stay.
 struct Edge {
@@ -195,7 +200,7 @@ fn descend(
                 largest = largest.max(d.abs());
             }
         }
-        if smoothing <= SMOOTHING * size && largest < 2e-3 * size && max_abs(&r) < 1e-3 * size {
+        if smoothing <= SMOOTHING * size && largest < SETTLED * size && max_abs(&r) < 1e-3 * size {
             return Some((it + 1, x));
         }
         smoothing = (smoothing * 0.85).max(SMOOTHING * size);
@@ -293,7 +298,7 @@ pub(super) fn keep_drawing(
     residual: f64,
     budget: &mut Budget,
 ) -> (usize, Option<f64>) {
-    if !edit.changed.iter().any(|(_, _, kind, old)| kind.value().is_some_and(|new| (new - old).abs() > EDITED)) {
+    if !edit.edited {
         return (0, None);
     }
     // Mirrored lines keep their lengths, not their vectors (`keep_symmetry_lengths`).
