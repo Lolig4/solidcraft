@@ -83,6 +83,10 @@ pub struct Profile {
     split_from: Option<Arc<SplitBoundary>>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
+    /// The curves each segment of `region` is a piece of, loop by loop (outer, then holes): not
+    /// `outer_curves`, whose pieces a restored free-form curve can shorten and turn round.
+    #[serde(skip)]
+    drawn_by: Vec<LoopCurves>,
     pub area: f64,
     pub centroid: Vec2,
     // Computed before exact-segment restoration; never trusted from serialized input.
@@ -96,6 +100,26 @@ pub struct Profile {
     hull: OnceLock<Option<Aabb2>>,
     #[serde(skip)]
     outline: OnceLock<RegionOutline>,
+}
+
+/// The curves each segment of a profile's loop is a piece of.
+#[derive(Clone, Debug)]
+struct LoopCurves {
+    /// For each segment, in the order the loop was traced: the curve and the others lying on it.
+    /// Empty where that is not known.
+    ids: Arc<Vec<Vec<String>>>,
+    /// Whether the region holds the loop the other way round.
+    reversed: bool,
+}
+
+impl LoopCurves {
+    /// The curves of the region's `n` segments in its own order, each empty where not known.
+    fn in_order(&self, n: usize) -> Vec<Vec<String>> {
+        if self.ids.len() != n {
+            return vec![Vec::new(); n];
+        }
+        if self.reversed { self.ids.iter().rev().cloned().collect() } else { self.ids.to_vec() }
+    }
 }
 
 impl Profile {
@@ -632,18 +656,17 @@ struct Walk {
 ///
 /// Given `corners`, so do all the loops that meet there ([`Turns::ByPieces`]): a piece two regions
 /// share has to be the same in both. The corners in the set stay where the pieces meet (nodes,
-/// each at its place in the list; `nodes` has the two of each segment). Returned with the loop
-/// are the corners it finds no crossing at that are not in the set.
+/// each at its place in the list; `nodes` has the two of each segment).
 fn restore_exact(
     segs: Vec<Seg2>,
     tags: &[Option<(Piece, bool)>],
     nodes: &[(usize, usize)],
     exact: &std::collections::HashMap<usize, Vec<Seg2>>,
     corners: Option<(&HashSet<usize>, &[Vec2])>,
-) -> (Vec<Seg2>, Vec<usize>) {
+) -> Restored {
     let n = segs.len();
     if n == 0 || tags.len() != n || tags.iter().all(Option::is_none) {
-        return (segs, Vec::new());
+        return Restored { segs, pieces: (0..n).collect(), without: Vec::new() };
     }
     let key = |i: usize| tags.get(i % n).copied().flatten().map(|((ci, k, _, _), fwd)| (ci, k, fwd));
     // Start where a run begins so no run wraps around.
@@ -651,6 +674,8 @@ fn restore_exact(
     let mut runs: Vec<Run> = Vec::new();
     // The node each run ends at.
     let mut ends_at: Vec<Option<usize>> = Vec::new();
+    // The pieces each run holds: all of one curve, or one alone.
+    let mut held: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < n {
         let k0 = key(r + i);
@@ -659,6 +684,7 @@ fn restore_exact(
             j += 1;
         }
         let run: Vec<usize> = (i..j).map(|x| (r + x) % n).collect();
+        held.push(run.first().copied().unwrap_or_default());
         let plain: Vec<Seg2> = run.iter().filter_map(|x| segs.get(*x).copied()).collect();
         ends_at.push(run.last().and_then(|x| nodes.get(*x)).map(|e| e.1));
         let full = k0.and_then(|(ci, k, fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
@@ -743,8 +769,12 @@ fn restore_exact(
             }
         }
     }
+    let made = |runs: Vec<Run>, together: bool| -> (Vec<Seg2>, Vec<usize>) {
+        runs.into_iter().zip(held).flat_map(|(run, piece)| run.into_segs(together).into_iter().map(move |s| (s, piece))).unzip()
+    };
     let Some((by_chords, at)) = corners else {
-        return (runs.into_iter().flat_map(|r| r.into_segs(false)).collect(), Vec::new());
+        let (segs, pieces) = made(runs, false);
+        return Restored { segs, pieces, without: Vec::new() };
     };
     // Pieces that end within the tolerance of a corner share it: in every loop its chords end at
     // one point.
@@ -764,8 +794,20 @@ fn restore_exact(
     // A run that is chords all along after that keeps both its corners.
     let fell = |i: usize| was_exact.get(i) == Some(&true) && matches!(runs.get(i), Some(Run::Plain(_)));
     without.extend(joined.into_iter().filter(|&a| fell(a) || fell((a + 1) % m)));
-    let corners = without.iter().filter_map(|a| ends_at.get(*a).copied().flatten()).filter(|n| !by_chords.contains(n)).collect();
-    (runs.into_iter().flat_map(|r| r.into_segs(true)).collect(), corners)
+    let without = without.iter().filter_map(|a| ends_at.get(*a).copied().flatten()).filter(|n| !by_chords.contains(n)).collect();
+    let (segs, pieces) = made(runs, true);
+    Restored { segs, pieces, without }
+}
+
+/// What [`restore_exact`] makes of a loop.
+#[derive(Clone, Default)]
+struct Restored {
+    segs: Vec<Seg2>,
+    /// For each of `segs`, the place among the loop's pieces of one it was made from: the segments
+    /// can be fewer than the pieces, and start at another one.
+    pieces: Vec<usize>,
+    /// The corners no crossing was found at that are not among those given.
+    without: Vec<usize>,
 }
 
 /// The crossing `(p, ta, tb)` found for the end of `a` and the start of `b`; where the search
@@ -2223,6 +2265,10 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         for (name, others) in l.ids.iter().zip(&mut l.alternates) {
             others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
         }
+        for curves in Arc::make_mut(&mut l.drawn_by) {
+            let others: Vec<String> = curves.iter().filter_map(|name| beside.get(name.as_str())).flatten().cloned().collect();
+            curves.extend(others);
+        }
     }
     one
 }
@@ -2245,6 +2291,8 @@ struct IslandLoop {
     /// For each piece of `ids`, the other curves lying on it ([`without_overlaps`]).
     alternates: Vec<Vec<String>>,
     split_from: Option<Arc<SplitBoundary>>,
+    /// The curves each segment of `lp` is a piece of ([`LoopCurves::ids`]).
+    drawn_by: Arc<Vec<Vec<String>>>,
     /// Connected component within the island (loops of one component never nest).
     comp: usize,
     complete: Option<Vec<String>>,
@@ -2260,7 +2308,10 @@ impl IslandLoop {
         let poly = lp.polyline(CONTAINS_TOL);
         let bounds = poly.bounds();
         let area = lp.signed_area().abs();
-        IslandLoop { lp, poly, ids, alternates: Vec::new(), split_from: None, comp, complete, key, bounds, area }
+        // One curve alone draws every segment; of several the caller says which draws which
+        // ([`with_drawn_by`](Self::with_drawn_by)).
+        let drawn_by = if ids.len() == 1 { vec![ids.clone(); lp.segs.len()] } else { Vec::new() };
+        IslandLoop { lp, poly, ids, alternates: Vec::new(), split_from: None, drawn_by: Arc::new(drawn_by), comp, complete, key, bounds, area }
     }
 
     fn with_alternates(mut self, alternates: Vec<Vec<String>>) -> IslandLoop {
@@ -2268,10 +2319,24 @@ impl IslandLoop {
         self
     }
 
+    /// `pieces`: for each segment of the loop, the place in its `ids` of the piece it came from.
+    fn with_drawn_by(mut self, pieces: &[usize]) -> IslandLoop {
+        let curves =
+            |&k: &usize| -> Vec<String> { self.ids.get(k).into_iter().chain(self.alternates.get(k).into_iter().flatten()).cloned().collect() };
+        self.drawn_by = Arc::new(pieces.iter().map(curves).collect());
+        self
+    }
+
     /// Rough size, for bounding the cache.
     fn weight(&self) -> usize {
         let shared = self.split_from.as_ref().map_or(0, |split| split.curves.len().div_ceil(split.pieces));
-        self.lp.segs.len() + self.poly.len() + self.ids.len() + self.alternates.iter().map(Vec::len).sum::<usize>() + shared + 1
+        self.lp.segs.len()
+            + self.poly.len()
+            + self.ids.len()
+            + self.alternates.iter().map(Vec::len).sum::<usize>()
+            + self.drawn_by.iter().map(Vec::len).sum::<usize>()
+            + shared
+            + 1
     }
 }
 
@@ -3504,15 +3569,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         // chords is one of chords in each that has it, or two regions' copies of a shared edge
         // would differ.
         let mut by_chords: HashSet<usize> = HashSet::new();
-        let mut restored: Vec<Vec<Seg2>> = vec![Vec::new(); traces.len()];
+        let mut restored: Vec<Restored> = vec![Restored::default(); traces.len()];
         let mut again: Vec<usize> = (0..traces.len()).collect();
         while !again.is_empty() {
             let mut more: HashSet<usize> = HashSet::new();
             for &i in &again {
                 let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
-                let (segs, without) = restore_exact(w.segs.clone(), &w.ptags, &w.nodes, &exact, corners.map(|at| (&by_chords, at)));
-                *to = segs;
-                more.extend(without);
+                *to = restore_exact(w.segs.clone(), &w.ptags, &w.nodes, &exact, corners.map(|at| (&by_chords, at)));
+                more.extend(to.without.iter().copied());
             }
             again = if more.is_empty() {
                 Vec::new()
@@ -3521,7 +3585,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             };
             by_chords.extend(more);
         }
-        for (trace, segs) in traces.into_iter().zip(restored) {
+        for (trace, Restored { segs, pieces, .. }) in traces.into_iter().zip(restored) {
             let Walk { start, hs, ids, alts, coverage_tags, .. } = trace;
             let lp = Loop2 { segs: close_line_joints(segs, ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
@@ -3550,7 +3614,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 let curve = edges.get(start / 2).map(|e| e.curve).unwrap_or(usize::MAX);
                 let complete = whole_graph_complete.then(|| complete_loop(&coverage_tags, &expected, sk)).flatten();
                 traced.push((loops.len(), hs, 2.0 * area.abs() < LOBE_WIDTH * perimeter));
-                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts));
+                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts).with_drawn_by(&pieces));
             }
         }
         record_splits(&before, &edges, &twins, &curve_end_index, &traced, &mut loops);
@@ -3936,6 +4000,9 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
             let kids: Vec<usize> = kids_of.get(i).cloned().unwrap_or_default();
             let holes: Vec<Loop2> = kids.iter().filter_map(|k| loops.get(*k).map(|(h, _, _, _)| h.ccw().reversed())).collect();
             let hole_curves: Vec<Vec<String>> = kids.iter().filter_map(|k| loops.get(*k).map(|(_, ids, _, _)| (*ids).clone())).collect();
+            let curves_of = |k: usize, reversed: bool| all.get(k).map(|(_, l)| LoopCurves { ids: l.drawn_by.clone(), reversed });
+            let hole_loops = kids.iter().filter_map(|&k| curves_of(k, loops.get(k)?.0.is_ccw()));
+            let drawn_by = curves_of(i, !l.is_ccw()).into_iter().chain(hole_loops).collect();
             let region = Region2 { outer: l.ccw(), holes };
             let area = region.area();
             let centroid = region.centroid();
@@ -3949,6 +4016,7 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 outer_alternates: all.get(i).map(|(_, l)| l.alternates.clone()).unwrap_or_default(),
                 split_from: all.get(i).and_then(|(_, l)| l.split_from.clone()),
                 hole_curves,
+                drawn_by,
                 area,
                 centroid,
                 complete_outer: (*complete_outer).clone(),
@@ -4309,23 +4377,25 @@ fn same_seg(a: &Seg2, b: &Seg2, end_tol: f64, carrier_tol: f64) -> bool {
 }
 
 /// A closed loop's segments with each run that `joins` says continue one another made one line.
-fn rejoined(segs: Vec<Seg2>, joins: &impl Fn(&Seg2, &Seg2) -> bool) -> Vec<Seg2> {
+/// Each comes with the pieces it was made from, those of a run one after the other.
+fn rejoined(segs: Vec<(Seg2, Vec<usize>)>, joins: &impl Fn(&Seg2, &Seg2) -> bool) -> Vec<(Seg2, Vec<usize>)> {
     let n = segs.len();
-    let join = |i: usize| segs.get((i + n - 1) % n).zip(segs.get(i)).is_some_and(|(s, t)| joins(s, t));
+    let join = |i: usize| segs.get((i + n - 1) % n).zip(segs.get(i)).is_some_and(|((s, _), (t, _))| joins(s, t));
     // Start where a run starts; a loop that is all one run (it can't close) stays as it is.
     let Some(k) = (0..n).find(|&i| !join(i)) else { return segs };
-    let mut out: Vec<Seg2> = Vec::with_capacity(n);
+    let mut out: Vec<(Seg2, Vec<usize>)> = Vec::with_capacity(n);
     for j in 0..n {
         let i = (k + j) % n;
-        let Some(s) = segs.get(i).copied() else { continue };
+        let Some((s, pieces)) = segs.get(i) else { continue };
         if j > 0
             && join(i)
-            && let Some(Seg2::Line { b, .. }) = out.last_mut()
+            && let Some((Seg2::Line { b, .. }, joined)) = out.last_mut()
         {
             *b = s.end();
+            joined.extend(pieces);
             continue;
         }
-        out.push(s);
+        out.push((*s, pieces.clone()));
     }
     out
 }
@@ -4439,12 +4509,12 @@ impl PointGrid {
 }
 
 /// `regions` with each region that repeats an earlier one (the same boundary within a small
-/// tolerance) left out.
-fn without_repeats(regions: &[Region2]) -> Vec<Region2> {
+/// tolerance) left out: the places of those kept.
+fn without_repeats(regions: &[Region2]) -> Vec<usize> {
     // Beyond this many regions, keep them as they are.
     const MAX_COMPARED: usize = 5000;
     if regions.len() < 2 || regions.len() > MAX_COMPARED {
-        return regions.to_vec();
+        return (0..regions.len()).collect();
     }
     let keys: Vec<(f64, Vec2, f64)> =
         regions.iter().map(|r| (r.outer.signed_area().abs(), r.outer.centroid(), r.outer.segs.iter().map(Seg2::length).sum::<f64>())).collect();
@@ -4476,7 +4546,7 @@ fn without_repeats(regions: &[Region2]) -> Vec<Region2> {
             }
         }
     }
-    kept.iter().filter_map(|&i| regions.get(i).cloned()).collect()
+    kept
 }
 
 /// Whether two regions have the same boundary within `tol`: the same outer loop and the same
@@ -4663,8 +4733,9 @@ fn partial_overlap(a: Seg2, b: Seg2, end_tol: f64, carrier_tol: f64) -> Option<(
 
 /// Split alive segments from distinct loops wherever one partially overlaps the reverse of
 /// another along the same curve, so a follow-up [`cancel_opposite_pairs`] cancels the shared
-/// stretch and leaves the non-overlapping remainder intact (#25609).
-fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive: &mut Vec<bool>, tol: f64) -> bool {
+/// stretch and leaves the non-overlapping remainder intact (#25609). Each part keeps the loop and
+/// the piece it was cut from.
+fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, pieces: &mut Vec<usize>, alive: &mut Vec<bool>, tol: f64) -> bool {
     let mut first_loop: Option<usize> = None;
     let mut multi_loop = false;
     for (&is_alive, &lid) in alive.iter().zip(loop_ids.iter()) {
@@ -4739,17 +4810,21 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
     let mut projected = segs.len();
     let mut new_segs: Vec<Seg2> = Vec::with_capacity(segs.len() + splits.len());
     let mut new_loops: Vec<usize> = Vec::with_capacity(loop_ids.len() + splits.len());
+    let mut new_pieces: Vec<usize> = Vec::with_capacity(pieces.len() + splits.len());
     let mut new_alive: Vec<bool> = Vec::with_capacity(alive.len() + splits.len());
     for (i, (&seg, (&lid, &is_alive))) in segs.iter().zip(loop_ids.iter().zip(alive.iter())).enumerate() {
+        let piece = pieces.get(i).copied().unwrap_or(usize::MAX);
         if !is_alive {
             new_segs.push(seg);
             new_loops.push(lid);
+            new_pieces.push(piece);
             new_alive.push(false);
             continue;
         }
         let Some(mut ts) = splits.remove(&i) else {
             new_segs.push(seg);
             new_loops.push(lid);
+            new_pieces.push(piece);
             new_alive.push(true);
             continue;
         };
@@ -4770,6 +4845,7 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
         if cuts.len() <= 2 {
             new_segs.push(seg);
             new_loops.push(lid);
+            new_pieces.push(piece);
             new_alive.push(true);
             continue;
         }
@@ -4782,6 +4858,7 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
             if let [t0, t1] = *w {
                 new_segs.push(exact_part(seg, t0, t1));
                 new_loops.push(lid);
+                new_pieces.push(piece);
                 new_alive.push(true);
             }
         }
@@ -4789,6 +4866,7 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
     if did_split {
         *segs = new_segs;
         *loop_ids = new_loops;
+        *pieces = new_pieces;
         *alive = new_alive;
     }
     did_split
@@ -4797,11 +4875,63 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
 /// Union of regions that touch along shared boundary segments (one extrude of several adjacent
 /// profiles makes one body). Disjoint regions stay separate.
 pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
+    merge_tracked(regions).into_iter().map(|(r, _)| r).collect()
+}
+
+/// [`merge_regions`] of `profiles` of `sk`, with the curves each segment of each region was drawn
+/// by (outer loop, then holes, as [`Region2::loops`] gives them). The search moves a profile's
+/// corners onto shared nodes, so a segment can lie a few nanometres off its curve, where no search
+/// by position finds it; this follows the pieces instead. Curves drawn over a projected one name
+/// the segment alone, and a segment several curves were joined into has them all, in the sketch's
+/// order. Empty for a segment not every piece of which is known.
+pub fn merge_profiles<P: std::borrow::Borrow<Profile>>(sk: &Sketch, profiles: &[P]) -> Vec<(Region2, Vec<Vec<String>>)> {
+    let regions: Vec<Region2> = profiles.iter().map(|p| p.borrow().region.clone()).collect();
+    let pieces: Vec<Vec<String>> = profiles
+        .iter()
+        .map(P::borrow)
+        .flat_map(|p| {
+            p.region.loops().enumerate().flat_map(|(k, l)| p.drawn_by.get(k).map_or(vec![Vec::new(); l.segs.len()], |c| c.in_order(l.segs.len())))
+        })
+        .collect();
+    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    let curves = |from: &Vec<usize>| -> Vec<String> {
+        let mut found: Vec<usize> = Vec::new();
+        for piece in from {
+            let ids = pieces.get(*piece).map(Vec::as_slice).unwrap_or_default();
+            let known: Option<Vec<usize>> = ids.iter().map(|id| index.get(id.as_str()).copied()).collect();
+            match known {
+                Some(known) if !known.is_empty() => found.extend(known),
+                _ => return Vec::new(),
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        let drawn = |i: &usize| sk.curves.get(*i).is_some_and(|c| c.link.is_none());
+        if found.iter().any(drawn) {
+            found.retain(drawn);
+        }
+        found.iter().filter_map(|i| sk.curves.get(*i)).map(|c| c.id.clone()).collect()
+    };
+    merge_tracked(&regions).into_iter().map(|(region, from)| (region, from.iter().map(curves).collect())).collect()
+}
+
+/// The places in all segments of `regions` (region by region, outer loop then holes) of the
+/// segments of region `k`, each on its own: what a region left as it is was made from.
+fn own_pieces(regions: &[Region2], k: usize) -> Vec<Vec<usize>> {
+    let count = |r: &Region2| r.loops().map(|l| l.segs.len()).sum::<usize>();
+    let before: usize = regions.iter().take(k).map(count).sum();
+    (0..regions.get(k).map_or(0, count)).map(|i| vec![before + i]).collect()
+}
+
+/// [`merge_regions`], with the segments of `regions` each segment of the result was made from: its
+/// places counted region by region, outer loop then holes.
+fn merge_tracked(regions: &[Region2]) -> Vec<(Region2, Vec<Vec<usize>>)> {
+    let given = regions;
     // A region drawn again on top of another is one region (#5543): a circle drawn twice at one
     // place is two profiles, and extruded as two coincident tools a cut through a grid of holes
     // with four such circles retried with the tool nudged and took fifty times as long.
-    let distinct = without_repeats(regions);
-    let regions = distinct.as_slice();
+    let kept = without_repeats(given);
+    let unmerged = || kept.iter().filter_map(|&k| Some((given.get(k)?.clone(), own_pieces(given, k)))).collect::<Vec<_>>();
     // Curve ends this close are one corner of a profile, so two regions' copies of a boundary
     // whose corners are that close are one shared boundary: a tangent touch splits into two
     // corners a few hundredths of a micron apart, each region taking its own (#12612).
@@ -4811,31 +4941,35 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     // cancel against each other.
     let mut segs: Vec<Seg2> = Vec::new();
     let mut loop_ids: Vec<usize> = Vec::new();
+    let mut pieces: Vec<usize> = Vec::new();
     let mut next_loop_id = 0usize;
-    for r in regions {
-        let outer = r.outer.ccw().segs;
-        loop_ids.extend(std::iter::repeat_n(next_loop_id, outer.len()));
-        segs.extend(outer);
-        next_loop_id += 1;
-        for h in &r.holes {
-            let hole = h.ccw().reversed().segs;
-            loop_ids.extend(std::iter::repeat_n(next_loop_id, hole.len()));
-            segs.extend(hole);
-            next_loop_id += 1;
+    let mut first_piece = 0usize;
+    for (k, r) in given.iter().enumerate() {
+        let taken = kept.binary_search(&k).is_ok();
+        for (h, l) in r.loops().enumerate() {
+            let n = l.segs.len();
+            if taken {
+                let turned = l.is_ccw() != (h == 0);
+                segs.extend(if h == 0 { l.ccw() } else { l.ccw().reversed() }.segs);
+                loop_ids.extend(std::iter::repeat_n(next_loop_id, n));
+                pieces.extend((0..n).map(|i| first_piece + if turned { n - 1 - i } else { i }));
+                next_loop_id += 1;
+            }
+            first_piece += n;
         }
     }
     if segs.len() > MAX_EDGES {
-        return regions.to_vec();
+        return unmerged();
     }
     // Drop pairs that run against each other (shared boundaries and exact slits), splitting any
     // partially overlapping opposite segments between distinct loops first when needed (#25609).
     let mut alive = vec![true; segs.len()];
     let mut shared = cancel_opposite_pairs(&segs, &loop_ids, &mut alive, tol);
-    if split_partial_overlaps(&mut segs, &mut loop_ids, &mut alive, tol) {
+    if split_partial_overlaps(&mut segs, &mut loop_ids, &mut pieces, &mut alive, tol) {
         shared |= cancel_opposite_pairs(&segs, &loop_ids, &mut alive, tol);
     }
     if !shared {
-        return regions.to_vec();
+        return unmerged();
     }
     // Where the shared boundaries ended, the outline is left split in two: the lines on either
     // side are one edge again (else they make split faces and vertices that booleans trip on).
@@ -4853,6 +4987,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         _ => false,
     };
     let rest: Vec<Seg2> = segs.iter().zip(&alive).filter(|(_, a)| **a).map(|(s, _)| *s).collect();
+    let rest_pieces: Vec<usize> = pieces.iter().zip(&alive).filter(|(_, a)| **a).map(|(p, _)| *p).collect();
     let mut start_grid = PointGrid::new(tol, rest.len());
     for (k, s) in rest.iter().enumerate() {
         start_grid.insert(s.start(), k);
@@ -4861,13 +4996,13 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     // taking the sharpest left turn where several continue at the same corner.
     let mut used = vec![false; rest.len()];
     let mut nearby: Vec<(usize, f64)> = Vec::new();
-    let mut loops: Vec<Loop2> = Vec::new();
+    let mut loops: Vec<(Loop2, Vec<Vec<usize>>)> = Vec::new();
     let mut open = false;
     for start in 0..rest.len() {
         if used.get(start).copied().unwrap_or(true) {
             continue;
         }
-        let mut lp: Vec<Seg2> = Vec::new();
+        let mut lp: Vec<(Seg2, Vec<usize>)> = Vec::new();
         let mut cur = start;
         // Where the segment taken last ends: the next starts there, so each corner closes
         // exactly where two regions' corners were apart.
@@ -4878,7 +5013,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             }
             let Some(seg) = rest.get(cur).copied() else { break };
             let seg = corner.map_or(seg, |p| started_at(seg, p));
-            lp.push(seg);
+            lp.push((seg, rest_pieces.get(cur).copied().into_iter().collect()));
             let end = seg.end();
             let close_dist = rest.get(start).map_or(f64::INFINITY, |first| end.dist(first.start()));
             nearby.clear();
@@ -4895,7 +5030,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
                 }
             });
             if close_dist <= tol && lp.len() > 1 && (close_dist <= MERGE_TOL || close_dist <= best_next_dist + MERGE_TOL) {
-                if let Some(first) = lp.first_mut() {
+                if let Some((first, _)) = lp.first_mut() {
                     *first = started_at(*first, end);
                 }
                 break;
@@ -4915,38 +5050,39 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         }
         // A loop that encloses nothing (pieces running back over themselves, or a lone straight
         // line shorter than `tol`) is no boundary.
-        let is_single_line = lp.len() == 1 && matches!(lp.first(), Some(Seg2::Line { .. }));
-        if !lp.is_empty() && !is_single_line && lp.first().zip(lp.last()).is_some_and(|(f, l)| l.end().dist(f.start()) <= tol) {
-            let lp = Loop2 { segs: rejoined(lp, &rejoin) };
+        let is_single_line = lp.len() == 1 && matches!(lp.first(), Some((Seg2::Line { .. }, _)));
+        if !lp.is_empty() && !is_single_line && lp.first().zip(lp.last()).is_some_and(|((f, _), (l, _))| l.end().dist(f.start()) <= tol) {
+            let (segs, from) = rejoined(lp, &rejoin).into_iter().unzip();
+            let lp = Loop2 { segs };
             if area_about_start(&lp.segs).abs() > 1e-9 {
-                loops.push(lp);
+                loops.push((lp, from));
             }
         } else {
             open = true;
         }
     }
-    let mut out: Vec<Region2> = Vec::new();
+    let mut out: Vec<(Region2, Vec<Vec<usize>>)> = Vec::new();
     let mut outer_areas: Vec<f64> = Vec::new();
-    let mut holes: Vec<&Loop2> = Vec::new();
-    for l in &loops {
+    let mut holes: Vec<(&Loop2, &Vec<Vec<usize>>)> = Vec::new();
+    for (l, from) in &loops {
         let area = l.signed_area();
         if area > 0.0 {
-            out.push(Region2 { outer: l.clone(), holes: Vec::new() });
+            out.push((Region2 { outer: l.clone(), holes: Vec::new() }, from.clone()));
             outer_areas.push(area);
         } else if area < 0.0 {
-            holes.push(l);
+            holes.push((l, from));
         }
     }
     if !holes.is_empty() {
         let outer_polys: Vec<(Ring<Vec2>, Aabb2)> = out
             .iter()
-            .map(|r| {
+            .map(|(r, _)| {
                 let poly = r.outer.polyline(CONTAINS_TOL);
                 let bounds = poly.bounds();
                 (poly, bounds)
             })
             .collect();
-        for h in holes {
+        for (h, from) in holes {
             let probe = h.segs.first().map(Seg2::mid).unwrap_or_default();
             // Innermost containing outer loop.
             let mut best: Option<(f64, usize)> = None;
@@ -4959,9 +5095,10 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
                 }
             }
             if let Some((_, idx)) = best
-                && let Some(r) = out.get_mut(idx)
+                && let Some((r, pieces)) = out.get_mut(idx)
             {
                 r.holes.push(h.clone());
+                pieces.extend(from.iter().cloned());
             }
         }
     }
@@ -4970,9 +5107,9 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     let width = |r: &Region2| 2.0 * r.area() / r.loops().flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>().max(1e-12);
     let lost = |r: &Region2| {
         let inside = r.interior_point();
-        width(r) > APART && !out.iter().any(|o| o.contains(inside))
+        width(r) > APART && !out.iter().any(|(o, _)| o.contains(inside))
     };
-    if out.is_empty() || (open && regions.iter().any(lost)) { regions.to_vec() } else { out }
+    if out.is_empty() || (open && regions.iter().any(lost)) { unmerged() } else { out }
 }
 
 /// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
@@ -5977,6 +6114,7 @@ mod tests {
                     outer_alternates: all[i].1.alternates.clone(),
                     split_from: all[i].1.split_from.clone(),
                     hole_curves,
+                    drawn_by: Vec::new(),
                     area,
                     centroid,
                     complete_outer: (*complete_outer).clone(),
@@ -6101,7 +6239,7 @@ mod tests {
             }
             let is_single_line = lp.len() == 1 && matches!(lp.first(), Some(Seg2::Line { .. }));
             if !lp.is_empty() && !is_single_line && lp.first().zip(lp.last()).is_some_and(|(f, l)| l.end().dist(f.start()) <= tol) {
-                let lp = Loop2 { segs: rejoined(lp, &rejoin) };
+                let lp = Loop2 { segs: rejoined(lp.into_iter().map(|s| (s, Vec::new())).collect(), &rejoin).into_iter().map(|(s, _)| s).collect() };
                 if area_about_start(&lp.segs).abs() > 1e-9 {
                     loops.push(lp);
                 }
@@ -6240,7 +6378,7 @@ mod tests {
                 disjoint_with_dups.push(Region2 { outer: Loop2 { segs: rotated }, holes: Vec::new() });
             }
         }
-        let got_unique = without_repeats(&disjoint_with_dups);
+        let got_unique: Vec<Region2> = without_repeats(&disjoint_with_dups).into_iter().map(|i| disjoint_with_dups[i].clone()).collect();
         let want_unique = without_repeats_naive(&disjoint_with_dups);
         assert_same_regions(&got_unique, &want_unique);
         assert_eq!(got_unique.len(), 1000);

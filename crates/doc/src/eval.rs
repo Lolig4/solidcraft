@@ -9756,7 +9756,8 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
     fn exact(l: &Lineage) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
             && l.operands.iter().all(|operand| match operand.as_ref() {
-                Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
+                Operand::Made(roles) => roles.iter().all(|r| !r.is_empty()),
+                Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
                 Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
                 Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
@@ -16119,11 +16120,24 @@ fn drafted_closed_wall(
 ) -> Result<Traced> {
     let outline = Region2 { outer: r.outer.clone(), holes: Vec::new() };
     let inner = Region2 { outer: hole.clone(), holes: Vec::new() };
-    let roles =
-        crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&outline), caps: caps.clone(), cap_synonyms: cap_synonyms.clone(), thin };
+    let roles = crate::lineage::ProfileRoles {
+        sketch: Some(ss),
+        region: Some(&outline),
+        drawn_by: &[],
+        caps: caps.clone(),
+        cap_synonyms: cap_synonyms.clone(),
+        thin,
+    };
     let wall = drafted_tool(ss, &outline, start_plane, (0.0, len), sign, taper, corner, roles, notes)?;
     // The inner side's caps lie outside the wall: they name nothing.
-    let roles = crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&inner), caps: [None, None], cap_synonyms: Default::default(), thin };
+    let roles = crate::lineage::ProfileRoles {
+        sketch: Some(ss),
+        region: Some(&inner),
+        drawn_by: &[],
+        caps: [None, None],
+        cap_synonyms: Default::default(),
+        thin,
+    };
     let past = CLOSED_WALL_PAST * len.max(1.0);
     let cut = drafted_tool(ss, &inner, start_plane, (-past, len + past), sign, taper, corner, roles, notes)?;
     let made = kernel::boolean(&wall.body, &cut.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the taper closes the thin wall".into()))?;
@@ -24751,6 +24765,7 @@ fn extrude_cap_names(
 fn centered_extrude(
     plane: &Plane,
     region: &Region2,
+    drawn_by: &[Vec<String>],
     start: f64,
     end: f64,
     sketch: Option<&SolvedSketch>,
@@ -24761,7 +24776,7 @@ fn centered_extrude(
     // The faces' roles: the sketch curve under each side, the caps by where they lie.
     let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
     let (caps, cap_synonyms) = extrude_cap_names(cap_roles, lo, hi, one_sided_direction);
-    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
+    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), drawn_by, caps, cap_synonyms, thin })
 }
 
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
@@ -25308,7 +25323,9 @@ fn feature_tools_with_constructor(
             // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
             // without a thin wall.
             let mut closed_walls: Vec<bool> = Vec::new();
-            let regions = match thin {
+            // The curves each region's segments were drawn by, where the profiles are taken as drawn.
+            let mut drawn_by: Vec<Vec<Vec<String>>> = Vec::new();
+            let regions: Vec<Region2> = match thin {
                 Some(thin) => {
                     let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin, profiles)?.into_iter().unzip();
                     closed_walls = closed;
@@ -25325,8 +25342,13 @@ fn feature_tools_with_constructor(
                     SLIVERS.with(|s| s.taken.set(true));
                     solidcraft_sketch::merge_regions(&with)
                 }
-                None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
+                None => {
+                    let (regions, curves) = solidcraft_sketch::merge_profiles(&ss.sketch, &selected_profiles(&ss, profiles)?).into_iter().unzip();
+                    drawn_by = curves;
+                    regions
+                }
             };
+            let curves_of = |k: usize| drawn_by.get(k).map(Vec::as_slice).unwrap_or_default();
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {
                 Some(thin) => {
@@ -25455,7 +25477,7 @@ fn feature_tools_with_constructor(
                 let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                 let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
                 let ends = ToNextEnds { slanted_from: slanted_from.is_some() || curved_from, tapered, thin: thin.is_some() };
-                return extrude_to_next(&tst, &ss, &regions, start, toward, *operation, extent, &ends, trim_operand, to_body);
+                return extrude_to_next(&tst, &ss, &regions, &drawn_by, start, toward, *operation, extent, &ends, trim_operand, to_body);
             }
             // The plane To Object ends on, when it is flat: a face's plane, square to the
             // extrusion or at a slant to it (but not within 5 degrees of running along it), or
@@ -25726,8 +25748,10 @@ fn feature_tools_with_constructor(
                     extrude_within_reach([start, far])?;
                     let pick = extent.from.ok_or_else(|| refusal("missing surface point"))?.0;
                     let mut out = Vec::new();
-                    for region in &regions {
-                        for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
+                    for (k, region) in regions.iter().enumerate() {
+                        for tool in
+                            centered_extrude(&ss.plane, region, curves_of(k), start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)?
+                        {
                             let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
                                 kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
                                     .map_err(|e| match e {
@@ -25864,6 +25888,7 @@ fn feature_tools_with_constructor(
                         let roles = crate::lineage::ProfileRoles {
                             sketch: Some(&ss),
                             region: Some(r),
+                            drawn_by: curves_of(k),
                             caps: [c0.clone(), c1.clone()],
                             cap_synonyms: [s0.clone(), s1.clone()],
                             thin: None,
@@ -25892,6 +25917,7 @@ fn feature_tools_with_constructor(
                                 let roles = crate::lineage::ProfileRoles {
                                     sketch: Some(&ss),
                                     region: Some(r),
+                                    drawn_by: curves_of(k),
                                     caps: [c0, c1],
                                     cap_synonyms: [s0, s1],
                                     thin: None,
@@ -25901,6 +25927,7 @@ fn feature_tools_with_constructor(
                                 let roles = crate::lineage::ProfileRoles {
                                     sketch: Some(&ss),
                                     region: Some(r),
+                                    drawn_by: curves_of(k),
                                     caps: [start.0.clone(), far.0.clone()],
                                     cap_synonyms: [start.1.clone(), far.1.clone()],
                                     thin: None,
@@ -26033,6 +26060,7 @@ fn feature_tools_with_constructor(
                         let roles = crate::lineage::ProfileRoles {
                             sketch: Some(&ss),
                             region: Some(r),
+                            drawn_by: curves_of(k),
                             caps: caps.clone(),
                             cap_synonyms: cap_synonyms.clone(),
                             thin: thin_roles.as_ref(),
@@ -26176,10 +26204,11 @@ fn feature_tools_with_constructor(
             let mut tools = Vec::new();
             if let Some([(pos_lo, pos_hi), (neg_lo, neg_hi)]) = symmetric_intervals {
                 extrude_within_reach([neg_lo, pos_hi])?;
-                for r in &regions {
+                for (k, r) in regions.iter().enumerate() {
                     tools.extend(centered_extrude(
                         &ss.plane,
                         r,
+                        curves_of(k),
                         pos_lo,
                         pos_hi,
                         Some(&ss),
@@ -26190,6 +26219,7 @@ fn feature_tools_with_constructor(
                     tools.extend(centered_extrude(
                         &ss.plane,
                         r,
+                        curves_of(k),
                         neg_lo,
                         neg_hi,
                         Some(&ss),
@@ -26221,11 +26251,12 @@ fn feature_tools_with_constructor(
                     (None, None) => (lo, hi),
                 };
                 extrude_within_reach([run_lo + off, run_hi + off])?;
-                for r in &regions {
+                for (k, r) in regions.iter().enumerate() {
                     let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
                     tools.extend(centered_extrude(
                         &ss.plane,
                         r,
+                        curves_of(k),
                         run_lo + off,
                         run_hi + off,
                         Some(&ss),
@@ -26279,8 +26310,9 @@ fn feature_tools_with_constructor(
             if let Some((s_lo, s_hi)) = side_two {
                 // Each side-two tool with the profile it stands on.
                 let mut second = Vec::new();
-                for r in &regions {
-                    let side = centered_extrude(&ss.plane, r, s_lo + off, s_hi + off, Some(&ss), thin_roles.as_ref(), CapRoles::TwoSided, None)
+                for (k, r) in regions.iter().enumerate() {
+                    let (lo, hi) = (s_lo + off, s_hi + off);
+                    let side = centered_extrude(&ss.plane, r, curves_of(k), lo, hi, Some(&ss), thin_roles.as_ref(), CapRoles::TwoSided, None)
                         .map_err(|e| match e {
                             // An internal error keeps its class, so the evaluator retries it.
                             e @ DocError::Kernel(solidcraft_kernel::KernelError::Internal(_)) => e,
@@ -37866,6 +37898,7 @@ fn extrude_to_next(
     st: &ModelState,
     ss: &SolvedSketch,
     regions: &[Region2],
+    drawn_by: &[Vec<Vec<String>>],
     start: f64,
     toward: f64,
     operation: Operation,
@@ -37913,7 +37946,17 @@ fn extrude_to_next(
     let mut out = Vec::new();
     for (r, region) in regions.iter().enumerate() {
         let which = if regions.len() > 1 { format!("profile region {}", r + 1) } else { "the profile".to_string() };
-        for tool in centered_extrude(&ss.plane, region, start, far, Some(ss), None, CapRoles::ByHeight, None)? {
+        for tool in centered_extrude(
+            &ss.plane,
+            region,
+            drawn_by.get(r).map(Vec::as_slice).unwrap_or_default(),
+            start,
+            far,
+            Some(ss),
+            None,
+            CapRoles::ByHeight,
+            None,
+        )? {
             let refused = |why: String| Err(DocError::Invalid(why));
             match kernel::extrude_to_next(&tool.body, &kernel_bodies, along)? {
                 kernel::ToNextEnd::Stopped { body, hit, inside } => {
@@ -38268,7 +38311,7 @@ fn tapered_reach(
             envelopes.push(Traced::unnamed(kernel::extrude_tapered_between(&start_plane, &outer, 0.0, through, 0.0, sign, taper, corner)?));
         } else {
             let (lo, hi) = if sign < 0.0 { (base - through, base) } else { (base, base + through) };
-            envelopes.extend(centered_extrude(&ss.plane, &outer, lo, hi, None, None, CapRoles::ByHeight, None)?);
+            envelopes.extend(centered_extrude(&ss.plane, &outer, &[], lo, hi, None, None, CapRoles::ByHeight, None)?);
         }
     }
     let cut = match trim_to_curved_face(
@@ -38508,7 +38551,8 @@ fn half_cut_traced(input: &Traced, positive: bool, cap: &str, (part, tool): (Opt
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let cap = Some(cap.to_string());
     let caps = if positive { [cap, None] } else { [None, cap] };
-    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, drawn_by: &[], caps, cap_synonyms: Default::default(), thin: None }
+        .tool(tool, None);
     Ok(Some(Traced::step(part, &[input, &tool])))
 }
 
@@ -46587,7 +46631,8 @@ fn half_traced(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<T
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let section = Some("section".to_string());
     let caps = if positive { [section, None] } else { [None, section] };
-    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, drawn_by: &[], caps, cap_synonyms: Default::default(), thin: None }
+        .tool(tool, None);
     Ok(Some(Traced::step(part, &[input, &tool])))
 }
 

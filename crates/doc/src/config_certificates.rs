@@ -398,12 +398,17 @@ pub(crate) struct ExactSketchCurves<'a> {
 }
 
 impl<'a> ExactSketchCurves<'a> {
+    /// Whether the sketch is small enough for its curves to name faces at all.
+    pub(crate) fn certifies(sketch: &SolvedSketch) -> bool {
+        sketch.sketch.curves.len() <= 2000
+    }
+
     /// Prepare only bounded analytic curves, once per certification pass. Point lookup
     /// and segment allocation must not be repeated for every generated face.
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
         let mut segments = Vec::new();
         let mut free_form = Vec::new();
-        if sketch.sketch.curves.len() > 2000 {
+        if !Self::certifies(sketch) {
             return Self { segments, free_form };
         }
         for (index, curve) in sketch.sketch.curves.iter().enumerate() {

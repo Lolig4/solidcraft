@@ -63,7 +63,8 @@ pub(crate) struct FaceInfo {
     /// numbered because the faces around it did not tell it apart).
     pub verified: bool,
     /// Whether the face it is (a piece of) follows exact history though its own name may not:
-    /// `F2:top#1`, one of several pieces numbered by place, is exactly some piece of `F2:top`.
+    /// `F2:top#1`, one of several pieces numbered by place, is exactly some piece of `F2:top`; and a
+    /// wall named from geometry after the very curve the profile search drew it by is that curve's.
     pub rooted: bool,
     /// The name a Split Face piece had before Split Face named its pieces (told apart by the
     /// faces around it, see [`split_pieces`]): a reference a design saved then holds finds this very
@@ -193,7 +194,9 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
             let name = crate::naming::strip_piece(&name);
             let taken = exact.contains(name) && h.faces.get(fi).is_some_and(|face| built_by_unnamed_tool(face, &operands));
             let name = if taken { format!("F{fid}:face:{fi}") } else { name.to_string() };
-            *slot = Some(Named { name, verified: false, ..Named::default() });
+            // The guess is right where the profile search drew the wall by the very curve it says.
+            let rooted = h.faces.get(fi).is_some_and(|face| drawn_as(face, &operands, &name, fid));
+            *slot = Some(Named { name, verified: false, rooted, ..Named::default() });
         }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
@@ -658,6 +661,19 @@ fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
         && face.origins.iter().all(|origin| match *origin {
             FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
+            _ => false,
+        })
+}
+
+/// Whether every part of `face` is a wall this feature (`fid`) built without a role and drew by
+/// the curve that `name`, worked out from geometry, says it is named after.
+fn drawn_as(face: &FaceProv, operands: &[OperandNames], name: &str, fid: u64) -> bool {
+    let Some(role) = name.strip_prefix(&format!("F{fid}:")) else { return false };
+    !face.origins.is_empty()
+        && face.origins.iter().all(|origin| match *origin {
+            FaceOrigin::Face { operand, face } => {
+                operands.get(operand).is_some_and(|op| matches!(op.operand, Operand::Made(roles) if roles.drawn_as(face, role)))
+            }
             _ => false,
         })
 }

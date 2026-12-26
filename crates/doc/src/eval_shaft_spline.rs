@@ -369,7 +369,7 @@ fn for_space(tool: &Traced, k: u32) -> Traced {
             .iter()
             .map(|op| match op.as_ref() {
                 crate::lineage::Operand::Made(roles) => {
-                    Arc::new(crate::lineage::Operand::Made(roles.iter().map(|names| names.iter().map(numbered).collect()).collect()))
+                    Arc::new(crate::lineage::Operand::Made(roles.iter().map(|names| names.iter().map(numbered).collect()).collect::<Vec<_>>().into()))
                 }
                 _ => op.clone(),
             })

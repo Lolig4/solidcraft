@@ -601,7 +601,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     assert_eq!(taller.configuration_face_indices(&body, &target).unwrap(), tops);
 
     // A face made only of an unnamed tool's faces has no exact name.
-    let unnamed = Operand::Made(vec![Vec::new()]);
+    let unnamed = Operand::Made(vec![Vec::new()].into());
     let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false };
     let only = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: solidcraft_kernel::history::Change::Kept };
     assert!(from_origins(&only, &[one], 1).is_none());
@@ -1155,4 +1155,35 @@ fn a_piece_numbered_by_place_still_says_which_face_it_is_a_piece_of() {
     assert_eq!(names.roots(2), ["F3:side"]);
     assert!(names.roots(3).is_empty(), "a face worked out from geometry is no exact face");
     assert!(names.roots(9).is_empty());
+}
+
+/// A wall without a role is certainly the one its name, worked out from geometry, says only where
+/// every part of it was drawn by that very curve, by this feature.
+#[test]
+fn a_wall_named_from_geometry_is_rooted_only_where_its_own_curve_drew_it() {
+    let role = |id: &str| format!("side:{id}");
+    // Drawn by `a`; by `a` and `b` lying on it; by an unknown curve; named by its role.
+    let roles = vec![Vec::new(), Vec::new(), Vec::new(), vec![role("a")]];
+    let drawn_by = vec![vec![role("a")], vec![role("a"), role("b")], Vec::new(), vec![role("a")]];
+    let made = Operand::Made(crate::lineage::MadeRoles::drawn(roles, drawn_by));
+    let ops = [OperandNames { operand: &made, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false }];
+    let wall = |faces: &[usize]| FaceProv {
+        origins: faces.iter().map(|&face| FaceOrigin::Face { operand: 0, face }).collect(),
+        change: solidcraft_kernel::history::Change::Kept,
+    };
+    assert!(drawn_as(&wall(&[0]), &ops, "F1:side:a", 1));
+    assert!(drawn_as(&wall(&[0, 1]), &ops, "F1:side:a", 1));
+    assert!(drawn_as(&wall(&[1]), &ops, "F1:side:b", 1));
+    // Another curve's name, for the whole wall or a part of it.
+    assert!(!drawn_as(&wall(&[0]), &ops, "F1:side:b", 1));
+    assert!(!drawn_as(&wall(&[0, 1]), &ops, "F1:side:b", 1));
+    // Not known what drew it, or a part of it.
+    assert!(!drawn_as(&wall(&[2]), &ops, "F1:side:a", 1));
+    assert!(!drawn_as(&wall(&[0, 2]), &ops, "F1:side:a", 1));
+    assert!(!drawn_as(&wall(&[]), &ops, "F1:side:a", 1));
+    // Another feature's wall of that curve, and a piece of the wall.
+    assert!(!drawn_as(&wall(&[0]), &ops, "F2:side:a", 1));
+    assert!(!drawn_as(&wall(&[0]), &ops, "F1:side:a#1", 1));
+    // None of it names the wall: that stays as it was.
+    assert!(from_origins(&wall(&[0]), &ops, 1).is_none());
 }
