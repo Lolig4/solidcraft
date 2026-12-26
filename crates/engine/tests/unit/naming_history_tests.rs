@@ -2296,6 +2296,48 @@ fn saved_projections_of_numbered_edges_open_after_the_face_they_bound_is_split_i
     assert!(error(&cold, "Projection").is_some(), "{} off the edge", old[0]);
 }
 
+/// A round disc whose top a trough leaves in two pieces that only a number tells apart, one of
+/// them with a hole in it and a notch in its rim, which leaves the rim in two edges. A round on one
+/// of the two. All cuts stop above the bottom, so the disc's wall is one face throughout.
+fn round_on_the_rim_of_a_numbered_piece(hole: f64) -> Session {
+    let mut s = crate::session();
+    let on_rim = |degrees: f64, z: f64| {
+        let angle = degrees.to_radians();
+        [20.0 * angle.det_cos(), 20.0 * angle.det_sin(), z]
+    };
+    let up = [0, 0, 1];
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": up, "radius": 20, "height": 10, "body_name": "Disc"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, -30, 12], "axis": [0, 1, 0], "radius": 8, "height": 60, "operation": "cut", "name": "Trough"}));
+    run(&mut s, "solid.cylinder", json!({"base": [14, 0, 5], "axis": up, "radius": hole, "height": 20, "operation": "cut", "name": "Hole"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": on_rim(35.0, 5.0), "axis": up, "radius": 2, "height": 20, "operation": "cut", "name": "Notch"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [on_rim(55.0, 10.0)], "radius": 0.5, "tangent_chain": false, "name": "Round"}));
+    s
+}
+
+/// A piece of a face that only a number tells apart is cut in two by an upstream edit, and
+/// numbers alone tell the two apart again (`F1:top#2#1`, `F1:top#2#2`). A numbered edge saved on
+/// the piece is the one its point lies on; where the point is on none, the name stays lost.
+#[test]
+fn a_round_on_a_numbered_edge_follows_when_its_numbered_face_is_split_again() {
+    let mut s = round_on_the_rim_of_a_numbered_piece(3.0);
+    let saved = s.doc.features.iter().find(|f| f.name == "Round").unwrap().edge_names[0].clone();
+    assert!(saved.contains(":top#") && !saved.contains('[') && saved.contains('~'), "{saved}");
+    // The hole now reaches from the trough past the rim.
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"radius": "8"}}));
+    assert_eq!(error(&s, "Round"), None);
+    let built = round_on_the_rim_of_a_numbered_piece(8.0);
+    let now = &built.doc.features.iter().find(|f| f.name == "Round").unwrap().edge_names[0];
+    assert!(now.rsplit_once('~').unwrap().0.starts_with(saved.rsplit_once('~').unwrap().0) && *now != saved, "{saved} is {now} now");
+    assert!(has_volume(&s, "Disc", volume_of(&built, "Disc")), "{} instead of {}", volume_of(&s, "Disc"), volume_of(&built, "Disc"));
+    // The notch takes the part of the rim the round was picked on: nothing says which edge it is.
+    run(&mut s, "timeline.edit", json!({"feature": "Notch", "set": {"radius": "9"}}));
+    assert_eq!(reselect(&s, "Round").as_deref(), Some(saved.as_str()), "{:?}", error(&s, "Round"));
+}
+
 /// The volume of body `name` (0 when there is none).
 fn volume_of(s: &Session, name: &str) -> f64 {
     s.model.state().body(name).map_or(0.0, |b| solidcraft_kernel::measure(&b.body).unwrap().volume)

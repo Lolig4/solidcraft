@@ -854,13 +854,16 @@ fn recover_numbered_edge_of_split_face(b: &ModelBody, name: &str, near: Vec3) ->
     let level = |f: u32, n: &str| crate::history_names::matches(&faces, f as usize, n).filter(|l| exactly(*l));
     // A piece named after the faces around it. A numbered piece (`F4:top#2`) also answers to a
     // saved sibling (`F4:top#1`) as a piece, but nothing split it: like-named faces told apart only
-    // by where they lie, whose edges the saved number still tells apart (#22418). A numbered piece
+    // by where they lie, whose edges the saved number still tells apart (#22418). It is a piece of
+    // the saved face when its own name goes on from the saved one (`F4:top#2#1` for `F4:top#2`): a
+    // later cut left a numbered piece in several that nothing else tells apart. A numbered piece
     // that answers to the saved name as another name of its own is that face, and the saved number
     // counted its edges under that other name: a pipe's middle wall `F4:side#2` is the `F4:face:3`
     // builds before #14897 named it (#12485).
     let split = |f: u32, n: &str| {
         faces.faces.get(f as usize).and_then(|own| crate::piece_names::piece_parts(own)).is_some_and(|(_, around)| !around.is_empty())
             || faces.info.get(f as usize).is_some_and(|info| info.synonyms.iter().any(|s| s == n))
+            || faces.faces.get(f as usize).is_some_and(|own| numbered_piece_of(own, n))
     };
     // Both faces answer exactly, and at least one is a piece of the saved face, split since.
     let between = |p: u32, q: u32| {
@@ -874,6 +877,16 @@ fn recover_numbered_edge_of_split_face(b: &ModelBody, name: &str, near: Vec3) ->
     });
     let edge = on.next().filter(|_| on.next().is_none())?;
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// Whether face name `own` is a piece of the numbered piece `saved`, split again since and told
+/// apart by more numbers alone: `F4:top#2#1` of `F4:top#2`, never its sibling `F4:top#1`. A copy's
+/// piece only answers to the same copy's.
+fn numbered_piece_of(own: &str, saved: &str) -> bool {
+    let (own, saved) = (crate::persistent_name::written_now(own), crate::persistent_name::written_now(saved));
+    let ((own, here), (saved, at)) = (crate::history_names::instance_suffix(&own), crate::history_names::instance_suffix(&saved));
+    let numbered = |n: &str| n.rsplit_once('#').is_some_and(|(_, k)| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()));
+    here == at && own != saved && numbered(saved) && crate::history_names::descends(own, saved)
 }
 
 /// Find a saved edge between a face and a fillet's or chamfer's face whose name, in the older
