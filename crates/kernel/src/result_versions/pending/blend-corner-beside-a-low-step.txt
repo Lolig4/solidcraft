@@ -1,0 +1,1 @@
+blend: three equal rounds at a corner beside a step lower than their radius are built together and meet in their ball, where one built first left the corner open
