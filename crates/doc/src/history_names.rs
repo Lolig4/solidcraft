@@ -1693,6 +1693,9 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     if at != here {
         return None;
     }
+    if info.is_some_and(|i| same_corner(i, current, name)) {
+        return Some(Match::Exact);
+    }
     // The named face (or piece) was split further: this is one of its pieces.
     if descends(current, name) {
         return Some(Match::Piece);
@@ -1763,6 +1766,21 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     }
     let root = crate::naming::strip_piece(name);
     (crate::naming::strip_piece(current) == root).then_some(Match::Stem)
+}
+
+/// Whether the face `current` is the corner patch stored as `name`: the face where several rounds
+/// of one blend meet comes from all their edges. It is named after the first of them in the
+/// kernel's order, and the others tell it apart from that round (`F3:blend(A)#[F3:blend(B),
+/// F3:blend(C)]`). An edit can change that order, and the patch is named after another of its
+/// rounds then. A round comes from its own edge only, so it is never taken for the patch.
+fn same_corner(info: &FaceInfo, current: &str, name: &str) -> bool {
+    let Some((stem, around)) = crate::piece_names::piece_parts(name) else { return false };
+    let maker = |n: &str| crate::naming::blend_sides(n).and_then(|_| crate::persistent_name::made_by(n));
+    let Some(feature) = maker(stem) else { return false };
+    let own = crate::naming::strip_piece(current);
+    !around.is_empty()
+        && name.ends_with(']')
+        && std::iter::once(stem).chain(around).all(|n| maker(n) == Some(feature) && (n == own || info.aliases.iter().any(|a| a == n)))
 }
 
 /// Whether face `index` was made by merging the face stored as `name` into another: it holds that
