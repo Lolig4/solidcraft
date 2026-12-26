@@ -834,6 +834,9 @@ impl crate::Feature {
         for (i, n) in self.edge_names.iter_mut().enumerate() {
             let faces = frozen_faces.edges.get(i).map_or(frozen_faces, |body| frozen_faces.on(body));
             *n = remap_frozen_faces(n, ids, bodies, faces)?;
+            for merged in self.edge_refs.get_mut(i).into_iter().flat_map(|r| r.merged.iter_mut().flatten()) {
+                *merged = remap_frozen_faces(merged, ids, bodies, faces)?;
+            }
         }
         self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);

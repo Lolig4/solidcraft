@@ -20040,6 +20040,15 @@ pub struct EdgeRef {
     pub dir: Vec3,
     pub min: Vec3,
     pub max: Vec3,
+    /// The faces that were merged into each of the two faces the edge lay between, in the order of
+    /// its name's two faces ([`crate::name_lookup::merged_beside`]): an edit that parts such a face
+    /// parts the edge, and these names find its other parts.
+    #[serde(default, skip_serializing_if = "no_merged_faces")]
+    pub merged: [Vec<String>; 2],
+}
+
+fn no_merged_faces(merged: &[Vec<String>; 2]) -> bool {
+    merged.iter().all(Vec::is_empty)
 }
 
 /// The body each edge picked at `pts` lies on (the state before a blend): the named body, else,
@@ -20082,7 +20091,8 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
         for (i, e) in idx.into_iter().zip(edges) {
             let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
             if let Some(slot) = out.get_mut(i) {
-                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max });
+                let merged = e.map(|e| crate::name_lookup::merged_beside(b, e)).unwrap_or_default();
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, merged });
             }
         }
     }
@@ -20809,6 +20819,8 @@ pub(crate) struct ResolvedBlendEdges {
     /// The edges (indices in the body) that took the place of picked ones that are gone, each with
     /// the saved name of the picked one.
     pub(crate) replaced: Vec<(usize, String)>,
+    /// Those of `points` on further parts of a picked edge, beside the part its name finds.
+    pub(crate) parts: Vec<Vec3>,
 }
 
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
@@ -20853,8 +20865,10 @@ pub(crate) fn blend_edges_on(
             lost,
             by_proximity,
             replaced: Vec::new(),
+            parts: Vec::new(),
         });
     }
+    let own_radii = matches!(&f.kind, FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty());
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
     let mut suppressed_count = 0usize;
@@ -20865,6 +20879,7 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut in_place: Vec<(usize, String)> = Vec::new();
+    let mut further: Vec<Vec3> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
     for &i in idx {
         let p = pick(i);
@@ -20943,6 +20958,28 @@ pub(crate) fn blend_edges_on(
                         continue;
                     }
                 }
+                // One of its faces was merged from several when the edge was picked, and only the
+                // others still border it: the edge is theirs now.
+                let parts = parted_edge(mb, f, i);
+                if !parts.edges.is_empty() {
+                    let single = parts.edges.len() == 1;
+                    if own_radii && !single {
+                        return Err(DocError::reselect(stored.as_str()));
+                    }
+                    let taken = taken_edges(mb, f, edges, idx, &replaced, &mut found_by_name);
+                    for hit in parts.edges.into_iter().filter(|hit| !taken.contains(&hit.edge)) {
+                        replaced.push(hit.edge);
+                        if single {
+                            in_place.push((hit.edge, stored.clone()));
+                        }
+                        out.push((i, hit.point));
+                    }
+                    notes.push(format!("edge `{stored}` is now the edge of a face that was one with its own when it was picked"));
+                    if parts.unclear {
+                        notes.push(unclear_parts(stored));
+                    }
+                    continue;
+                }
                 // Both faces are still there but no longer meet: the edge that took its place.
                 if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name) {
                     replaced.push(hit.edge);
@@ -20972,6 +21009,28 @@ pub(crate) fn blend_edges_on(
         if let Some(note) = hit.note(stored) {
             notes.push(note);
         }
+        // The rest of an edge that came apart with a face merged from several (see [`EdgeRef`]).
+        let mut parts = parted_edge(mb, f, i);
+        parts.edges.retain(|part| part.edge != hit.edge);
+        if !parts.edges.is_empty() {
+            let taken = taken_edges(mb, f, edges, idx, &replaced, &mut found_by_name);
+            parts.edges.retain(|part| !taken.contains(&part.edge));
+        }
+        if !parts.edges.is_empty() {
+            if own_radii {
+                notes.push(format!("only a part of the saved edge `{stored}` is blended: an edge with a radius of its own takes one piece"));
+            } else {
+                notes.push(format!("the saved edge `{stored}` came apart into {} pieces, as a face beside it did", parts.edges.len() + 1));
+                for part in parts.edges {
+                    replaced.push(part.edge);
+                    further.push(part.point);
+                    out.push((i, part.point));
+                }
+            }
+        }
+        if parts.unclear {
+            notes.push(unclear_parts(stored));
+        }
         // Off the ends whether or not the body's box says it changed (#32693): two edits can
         // leave the box as it was (a plate 2 mm thicker under a boss 2 mm shorter) with the pick
         // at the end of its edge, where the edges that meet there are as near.
@@ -20983,7 +21042,17 @@ pub(crate) fn blend_edges_on(
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity, replaced: in_place })
+    Ok(ResolvedBlendEdges {
+        points: out,
+        warning,
+        suppressed_makers,
+        suppressed_count,
+        unnamed_lost,
+        lost,
+        by_proximity,
+        replaced: in_place,
+        parts: further,
+    })
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
@@ -21082,6 +21151,32 @@ fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx
         .collect()
 }
 
+/// The parts of blend `f`'s edge `i` on body `mb` that only the faces once merged into its own
+/// border (see [`EdgeRef::merged`]).
+fn parted_edge(mb: &ModelBody, f: &Feature, i: usize) -> crate::name_lookup::EdgeParts {
+    match (f.edge_names.get(i), f.edge_refs.get(i)) {
+        (Some(name), Some(r)) if !no_merged_faces(&r.merged) => crate::name_lookup::parts_by_merged_faces(mb, name, &r.merged),
+        _ => Default::default(),
+    }
+}
+
+/// The edges blend `f` already has: those its names find, and those in `replaced`.
+fn taken_edges(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    replaced: &[usize],
+    named: &mut Option<Vec<Option<usize>>>,
+) -> Vec<usize> {
+    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx));
+    found.iter().flatten().chain(replaced).copied().collect()
+}
+
+fn unclear_parts(stored: &str) -> String {
+    format!("only a part of the saved edge `{stored}` is blended: which other edges belong to it is not clear; pick them")
+}
+
 /// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
 /// on body `mb` when its stored name finds nothing although both its faces are still there (see
 /// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
@@ -21101,9 +21196,7 @@ fn replaced_blend_edge(
     // What the names find does not change while the lost ones take their places, so it is worked
     // out once per blend, not once per lost name. Edge `i` itself finds nothing, or this is not
     // called for it.
-    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx));
-    let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
-    taken.extend_from_slice(replaced);
+    let taken = taken_edges(mb, f, edges, idx, replaced, named);
     crate::naming::successor_edge(mb, name, p, dir, &taken)
 }
 
@@ -21117,6 +21210,9 @@ pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position]
     if let Ok(hit) = locate_blend_edge(mb, f, edges, name, p) {
         return Some(hit);
     }
+    if let Some(part) = parted_edge(mb, f, i).edges.into_iter().next() {
+        return Some(part);
+    }
     // Lost names before this one take their replacements first, as evaluating the blend does.
     let all: Vec<usize> = (0..edges.len()).collect();
     let mut replaced = Vec::new();
@@ -21125,7 +21221,13 @@ pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position]
     for j in 0..i {
         // A name that is trusted and finds nothing.
         let lost = edges.get(j).is_some_and(|q| trusted_edge_name(f, j, q.0).is_some()) && found.get(j).is_some_and(Option::is_none);
-        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named) {
+        if !lost {
+            continue;
+        }
+        let parts = parted_edge(mb, f, j).edges;
+        if !parts.is_empty() {
+            replaced.extend(parts.iter().map(|part| part.edge));
+        } else if let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named) {
             replaced.push(hit.edge);
         }
     }
@@ -42087,6 +42189,8 @@ fn eval_feature_kind(
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
             // The edges blended in place of picked ones that are gone, by body.
             let mut replaced: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+            // The points on further parts of a picked edge that came apart.
+            let mut further: Vec<Vec3> = Vec::new();
             // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
             // point on the edge it went to).
             let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
@@ -42132,6 +42236,7 @@ fn eval_feature_kind(
                 resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
                 found_picks.extend(res.points.iter().map(|&(i, q)| (*ti, i, q)));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
+                further.extend(res.parts);
                 if !res.replaced.is_empty() {
                     replaced.insert(*ti, res.replaced);
                 }
@@ -42270,6 +42375,21 @@ fn eval_feature_kind(
                     middles.iter().enumerate().map(round).collect()
                 });
                 Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
+            };
+            // Where the further parts of an edge that came apart can't be blended with the rest, the
+            // blend is made as its names alone have it, and says what it left.
+            let run_group = |group: &(usize, Vec<Vec3>)| -> Result<BlendGroupOut> {
+                let whole = run_group(group);
+                let (ti, edges) = group;
+                let (left, kept): (Vec<Vec3>, Vec<Vec3>) = edges.iter().partition(|p| further.contains(p));
+                let Err(e) = &whole else { return whole };
+                if left.is_empty() || kept.is_empty() {
+                    return whole;
+                }
+                let Ok(mut out) = run_group(&(*ti, kept)) else { return whole };
+                let at = left.iter().map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).collect::<Vec<_>>().join("; ");
+                out.group_notes.push(format!("only a part of a picked edge is blended: blending the rest of it, at {at}, fails ({e})"));
+                Ok(out)
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
                 kernel::map_on_threads(&active_groups, 16, run_group)
@@ -46152,7 +46272,7 @@ mod chain_tests {
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
-        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
+        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0), merged: Default::default() };
         doc.feature_mut(last).unwrap().edge_refs = vec![saved.clone(), saved];
         doc.change_param("w", "60", Some("mm"), None).unwrap();
         let mut m = Model::new();
@@ -48230,7 +48350,7 @@ mod blend_reference_hardening_tests {
         assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn, &mut Vec::new()).is_err());
 
         // An EdgeRef recorded on a disjoint body at x = 500..540 must not remap onto x = 0..40.
-        let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0) };
+        let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0), merged: Default::default() };
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn, &mut Vec::new()).is_err());
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn, &mut Vec::new()).is_err());
 

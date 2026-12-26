@@ -4016,3 +4016,56 @@ fn a_round_moved_to_the_edge_in_place_of_its_own_answers_to_the_name_it_was_save
     let on = names(&s, "Body1").into_iter().find(|(n, _)| n.starts_with(&format!("F{round}:blend("))).unwrap().0;
     assert!(on.contains(&format!("F{beside}:top")) && !on.contains(&format!("F{block}:top")), "{on}");
 }
+
+/// An edge along the top of two blocks joined flush lies beside one face made of both tops, and a
+/// round on it saves both. One block made taller parts the top and the edge: each part lies beside
+/// a top the round knows, so both are rounded and the round says so. A round with a radius per edge
+/// takes one part and says that the other is left. The round is whole again when the tops are.
+/// Where the kernel can't make the round along every part, it is made without the further ones.
+#[test]
+fn a_round_goes_on_along_an_edge_parted_with_the_merged_face_beside_it() {
+    let build = |fillet: serde_json::Value| {
+        let mut s = crate::session();
+        s.set_validation(solidcraft_kernel::Validation::EachStep);
+        run(&mut s, "parameters.add", json!({"name": "step", "expression": "10 mm"}));
+        for (sketch, name, x, height) in [("S", "Block", [20, 60], json!(10)), ("T", "Beside", [0, 20], json!("step"))] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let operation = if name == "Block" { "new_body" } else { "join" };
+            run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": height, "operation": operation, "name": name}));
+        }
+        run(&mut s, "solid.fillet", fillet);
+        s
+    };
+    let edge = 0.25 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let whole = |step: f64| 40.0 * 30.0 * 10.0 + 20.0 * 30.0 * step;
+    let mut s = build(json!({"edges": [[45, 0, 10]], "radius": 0.5, "name": "Round"}));
+    let (block, beside) = (id(&s, "Block"), id(&s, "Beside"));
+    let saved = s.doc.features.iter().find(|f| f.name == "Round").unwrap().clone();
+    assert!(saved.edge_names[0].contains(&format!("F{block}:top")), "{:?}", saved.edge_names);
+    assert!(saved.edge_refs[0].merged.iter().flatten().any(|n| *n == format!("F{beside}:top")), "{:?}", saved.edge_refs);
+    for step in [10.0, 12.0, 8.0, 10.0] {
+        change(&mut s, "step", &format!("{step} mm"));
+        assert_eq!(error(&s, "Round"), None, "step {step}");
+        let note = warning(&s, "Round");
+        assert_eq!(note.as_ref().is_some_and(|w| w.contains("2 pieces")), step != 10.0, "step {step}: {note:?}");
+        assert!(has_volume(&s, "Body1", whole(step) - 60.0 * edge), "step {step}: {}", volume_of(&s, "Body1"));
+    }
+
+    // The corner of the taller block, rounded by more than the step is high: a corner the kernel
+    // may learn to make, so the round is either whole or says what it left.
+    let mut s = build(json!({"edges": [[45, 0, 10], [0, 0, 5], [0, 15, 10]], "radius": 1, "name": "Round"}));
+    change(&mut s, "step", "10.4 mm");
+    assert_eq!(error(&s, "Round"), None);
+    let note = warning(&s, "Round");
+    assert!(note.as_ref().is_some_and(|w| w.contains("2 pieces")), "{note:?}");
+    let faces = s.model.state().bodies[0].body.face_count();
+    assert_eq!(note.as_ref().is_some_and(|w| w.contains("only a part")), faces < 12, "{faces} faces: {note:?}");
+
+    let mut s = build(json!({"edges": [[45, 0, 10]], "radius": 0.5, "edge_radii": [0.5], "tangent_chain": false, "name": "Round"}));
+    change(&mut s, "step", "12 mm");
+    let note = warning(&s, "Round");
+    assert!(note.as_ref().is_some_and(|w| w.contains("only a part")), "{note:?}");
+    assert!(has_volume(&s, "Body1", whole(12.0) - 40.0 * edge), "{}", volume_of(&s, "Body1"));
+}
