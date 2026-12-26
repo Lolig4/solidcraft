@@ -9885,3 +9885,61 @@ fn a_projected_edge_cut_in_two_fails_the_sketch_that_holds_its_middle() {
     run(&mut s, "parameters.change", json!({"name": "P", "expression": "10 mm"}));
     assert!(s.model.result(sketch).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
 }
+
+/// The left half of a 40 x 10 plate `H` high, divided at x 20 by a line that ends 4e-8 short of the
+/// plate's back: the profile's corner there lies off the back's line, and the back wall has no exact
+/// name. A slot through it starts at x = `P`. A sketch holds a point in the middle of the projected
+/// edge between the dividing face and the back wall.
+fn half_plate() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "5 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let ids = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 10], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, 10. - 4e-8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "H", "body_name": "Half", "profiles": [{"point": [10, 5]}]}));
+    // The premise: the back wall's name is still the one worked out from geometry.
+    let faces = run(&mut s, "model.faces", json!({"body": "Half"}));
+    let unsure: Vec<_> = faces["faces"].as_array().unwrap().iter().filter(|f| f["exact"] != true).map(|f| f["name"].clone()).collect();
+    assert_eq!(unsure.len(), 1, "{ids}: {faces}");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 1, "corner": ["P", 8, 1], "operation": "cut", "targets": ["Half"]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Half", "face": [20, 5, 2.5]}]}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    let back = sk.curves.iter().find(|c| c.kind.ends().is_some_and(|(a, b)| [a, b].iter().all(|p| (sk.points[*p].pos.x - 10.).abs() < 1e-6)));
+    let back = back.unwrap().id.clone();
+    let point = run(&mut s, "sketch.point", json!({"point": [9, 2.4]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.midpoint", json!({"point": point, "line": back}));
+    run(&mut s, "sketch.finish", json!({}));
+    (s, sketch)
+}
+
+/// The back wall is still the back line's: the projected edge beside it keeps the wall across it,
+/// and what is held on it follows.
+#[test]
+fn an_edge_beside_a_wall_whose_corner_was_moved_off_its_line_has_the_wall_across_it() {
+    let (mut s, sketch) = half_plate();
+    let sides = s.doc.sketch(sketch).unwrap().links[0].curve_sides.clone();
+    assert_eq!(sides.len(), 4, "{sides:?}");
+    assert!(sides.iter().all(|s| !s.is_empty()) && sides.iter().any(|s| *s == ["F2:side:l3"]), "{sides:?}");
+    for high in [7., 5.] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{high} mm")}));
+        assert!(s.model.result(sketch).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+        let st = s.model.state();
+        let held = st.sketch(sketch).unwrap().sketch.points.iter().find(|p| p.link.is_none() && p.id != "origin").unwrap().pos;
+        assert!((held.x - 10.).abs() < 1e-6 && (held.y - high / 2.).abs() < 1e-6, "{held:?}");
+    }
+}
+
+/// The slot reaches the edge and leaves it in two, both beside the same wall: the point held in
+/// its middle can go to neither, so the sketch fails and says so.
+#[test]
+fn an_edge_beside_a_wall_named_from_geometry_that_is_cut_in_two_fails_its_sketch() {
+    let (mut s, sketch) = half_plate();
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "15 mm"}));
+    let error = s.model.result(sketch).and_then(|r| r.error.clone());
+    assert!(error.as_ref().is_some_and(|e| e.to_string().contains("projected face of Half")), "{error:?}");
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "2 mm"}));
+    assert!(s.model.result(sketch).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+}

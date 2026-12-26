@@ -7222,3 +7222,112 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
+
+/// A 40 x 10 rectangle (`bottom`, `right`, `top`, `left`) and a divider at x 20 that stops 4e-8
+/// short of the top: closer than two points are told apart, so the search ends the top's pieces on
+/// the divider's end, off the line. `halves`: the top is two lines, `top` and `rest`.
+fn divided_plate(halves: bool) -> Sketch {
+    let mut sk = Sketch::new();
+    let mut line = |a: Vec2, b: Vec2, id: &str| {
+        sk.add_line(a, b, None, None, Some(id)).unwrap();
+    };
+    line(v(0.0, 0.0), v(40.0, 0.0), "bottom");
+    line(v(40.0, 0.0), v(40.0, 10.0), "right");
+    if halves {
+        line(v(40.0, 10.0), v(20.0, 10.0), "rest");
+        line(v(20.0, 10.0), v(0.0, 10.0), "top");
+    } else {
+        line(v(40.0, 10.0), v(0.0, 10.0), "top");
+    }
+    line(v(0.0, 10.0), v(0.0, 0.0), "left");
+    line(v(20.0, 0.0), v(20.0, 10.0 - 4e-8), "divider");
+    sk
+}
+
+/// The curves of the segment through `p`.
+fn curves_at((region, curves): &(cad_values::Region2, Vec<Vec<String>>), p: Vec2) -> Vec<String> {
+    let segs: Vec<Seg2> = region.loops().flat_map(|l| l.segs.clone()).collect();
+    assert_eq!(segs.len(), curves.len());
+    let hits: Vec<_> = segs.iter().zip(curves).filter(|(s, _)| s.point_at(s.closest_param(p)).dist(p) < 1e-3).collect();
+    assert_eq!(hits.len(), 1, "{p:?}: {hits:?}");
+    hits[0].1.clone()
+}
+
+#[test]
+fn a_merged_outline_knows_the_curves_of_a_side_the_search_moved_off_its_line() {
+    let sk = divided_plate(false);
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 2);
+    let left = profile_at_point(&ps, v(10.0, 5.0)).unwrap();
+    let one = merge_profiles(&sk, std::slice::from_ref(&ps[left]));
+    assert_eq!(one.len(), 1);
+    // The side really lies off the line it is a piece of.
+    assert!(one[0].0.outer.segs.iter().any(|s| [s.start(), s.end()].iter().any(|p| p.x > 19.0 && (p.y - 10.0).abs() > 1e-8 && p.y > 9.0)), "{one:?}");
+    for (p, id) in [(v(10.0, 10.0), "top"), (v(0.0, 5.0), "left"), (v(10.0, 0.0), "bottom"), (v(20.0, 5.0), "divider")] {
+        assert_eq!(curves_at(&one[0], p), [id]);
+    }
+    // Both halves: the pieces either side of the divider are one side again, of one line or two.
+    for (halves, top) in [(false, vec!["top"]), (true, vec!["rest", "top"])] {
+        let sk = divided_plate(halves);
+        let whole = merge_profiles(&sk, &find_profiles(&sk));
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].0.outer.segs.len(), 4, "{whole:?}");
+        for (p, ids) in [(v(10.0, 10.0), top), (v(0.0, 5.0), vec!["left"]), (v(10.0, 0.0), vec!["bottom"]), (v(40.0, 5.0), vec!["right"])] {
+            assert_eq!(curves_at(&whole[0], p), ids);
+        }
+    }
+}
+
+#[test]
+fn a_merged_side_with_a_piece_of_unknown_curves_stays_unnamed() {
+    let sk = divided_plate(false);
+    let mut ps = find_profiles(&sk);
+    let left = profile_at_point(&ps, v(10.0, 5.0)).unwrap();
+    // A profile read back from a file does not say which curve each segment is a piece of.
+    ps[left] = serde_json::from_str(&serde_json::to_string(&ps[left]).unwrap()).unwrap();
+    let alone = merge_profiles(&sk, std::slice::from_ref(&ps[left]));
+    assert!(alone[0].1.iter().all(Vec::is_empty), "{alone:?}");
+    let whole = merge_profiles(&sk, &ps);
+    assert_eq!(whole[0].0.outer.segs.len(), 4);
+    assert_eq!(curves_at(&whole[0], v(40.0, 5.0)), ["right"]);
+    for p in [v(10.0, 10.0), v(10.0, 0.0), v(0.0, 5.0)] {
+        assert!(curves_at(&whole[0], p).is_empty(), "{p:?}: {whole:?}");
+    }
+}
+
+/// A free-form side sampled in many pieces comes back as one segment, and the loop then starts at
+/// another corner: each segment still has its own curve. So do a hole's, which run the other way.
+#[test]
+fn a_merged_outline_with_a_spline_and_a_hole_knows_the_curve_of_every_segment() {
+    let mut sk = Sketch::new();
+    let mut line = |a: Vec2, b: Vec2, id: &str| {
+        sk.add_line(a, b, None, None, Some(id)).unwrap();
+    };
+    line(v(0.0, 0.0), v(40.0, 0.0), "bottom");
+    line(v(40.0, 0.0), v(40.0, 10.0), "right");
+    line(v(0.0, 10.0), v(0.0, 0.0), "left");
+    line(v(5.0, 3.0), v(9.0, 3.0), "h1");
+    line(v(9.0, 3.0), v(9.0, 6.0), "h2");
+    line(v(9.0, 6.0), v(5.0, 3.0), "h3");
+    line(v(25.0, 0.0), v(25.0, 20.0), "divider");
+    let pts = [v(40.0, 10.0), v(20.0, 14.0), v(0.0, 10.0)].map(|p| sk.add_point(p, None).unwrap()).to_vec();
+    sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("spline")).unwrap();
+    let ps = find_profiles(&sk);
+    let picked: Vec<Profile> = [v(2.0, 5.0), v(35.0, 5.0)].iter().map(|p| ps[profile_at_point(&ps, *p).unwrap()].clone()).collect();
+    for picked in [&picked[..1], &picked[..]] {
+        let merged = merge_profiles(&sk, picked);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0.holes.len(), 1);
+        let segs: Vec<Seg2> = merged[0].0.loops().flat_map(|l| l.segs.clone()).collect();
+        assert_eq!(segs.len(), merged[0].1.len());
+        for (s, ids) in segs.iter().zip(&merged[0].1) {
+            let [id] = ids.as_slice() else { panic!("{s:?}: {ids:?}") };
+            let own = sk.curve_index(id).unwrap();
+            let own = sk.exact_segs(own).unwrap_or_else(|| sk.segs(own));
+            for t in [0.1, 0.5, 0.9] {
+                let p = s.point_at(t);
+                assert!(own.iter().any(|o| o.point_at(o.closest_param(p)).dist(p) < 1e-3), "{id} is not under {s:?}");
+            }
+        }
+    }
+}

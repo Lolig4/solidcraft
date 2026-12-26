@@ -171,6 +171,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
             let roles = crate::lineage::ProfileRoles {
                 sketch: None,
                 region: None,
+                drawn_by: &[],
                 caps: [None, Some(role(format!("face:{cap}")))],
                 cap_synonyms: Default::default(),
                 thin: None,

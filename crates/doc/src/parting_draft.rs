@@ -1101,7 +1101,8 @@ fn half(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>>
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let parting = Some("parting".to_string());
     let caps = if positive { [parting, None] } else { [None, parting] };
-    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, drawn_by: &[], caps, cap_synonyms: Default::default(), thin: None }
+        .tool(tool, None);
     Ok(Some(Traced::step(part, &[input, &tool])))
 }
 

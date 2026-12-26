@@ -1075,6 +1075,7 @@ fn cut_members(
             let tool = crate::lineage::ProfileRoles {
                 sketch: None,
                 region: None,
+                drawn_by: &[],
                 caps: [Some(role.into()), None],
                 cap_synonyms: Default::default(),
                 thin: None,

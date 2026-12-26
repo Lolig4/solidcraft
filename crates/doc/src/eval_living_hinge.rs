@@ -198,7 +198,7 @@ pub(crate) fn cut(plane: &Plane, angle: f64, plan: &LivingHingePlan, slot_width:
     let mut tools: Vec<Traced> = Vec::new();
     for slot in &plan.slots {
         let region = route::living_hinge_slot_region(slot, slot_width);
-        tools.extend(centered_extrude(&frame, &region, -reach, reach, None, None, CapRoles::ByHeight, None)?);
+        tools.extend(centered_extrude(&frame, &region, &[], -reach, reach, None, None, CapRoles::ByHeight, None)?);
     }
     // The slots lie apart: the planner keeps material between them, so the kernel's own check of
     // their boxes is not asked, as for a cell grid's cells.

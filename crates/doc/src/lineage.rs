@@ -35,7 +35,7 @@ pub(crate) enum Operand {
     Inner(String),
     /// A body the feature built: each face's role (`side:<curve>`, `top`, `+x`, …; the first is
     /// its name, the others aliases), empty where the role is not known exactly.
-    Made(Vec<Vec<String>>),
+    Made(MadeRoles),
     /// A moved copy of a body another feature (`feature`) builds, instance `instance` of a
     /// pattern or mirror of that feature: its faces named by their roles in that feature
     /// (`F<feature>:<role>@F<pattern>.<instance>`). `source` names the specific output body
@@ -54,6 +54,45 @@ pub(crate) enum Operand {
     /// `unnamed_before` lists the faces builds before named from geometry (see
     /// `HoleRecord::unnamed_before`): that name stays a former name of each.
     Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, unnamed_before: Vec<usize> },
+}
+
+/// The roles of the faces of a body the feature built (see [`Operand::Made`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MadeRoles {
+    roles: Vec<Vec<String>>,
+    /// The roles (`side:<curve>`) of the curves the profile search followed where it drew a face
+    /// that has no role of its own; empty for other faces and where not known. They name nothing:
+    /// they only say that a name worked out from geometry is right ([`MadeRoles::drawn_as`]).
+    drawn_by: Vec<Vec<String>>,
+}
+
+impl MadeRoles {
+    /// `roles`, and for each face without one the roles of the curves it was drawn by.
+    pub(crate) fn drawn(roles: Vec<Vec<String>>, mut drawn_by: Vec<Vec<String>>) -> Self {
+        for (curves, _) in drawn_by.iter_mut().zip(&roles).filter(|(_, role)| !role.is_empty()) {
+            curves.clear();
+        }
+        Self { roles, drawn_by }
+    }
+
+    /// Whether face `face`, which has no role, was drawn by the curve of role `role`.
+    pub(crate) fn drawn_as(&self, face: usize, role: &str) -> bool {
+        self.drawn_by.get(face).is_some_and(|curves| curves.iter().any(|curve| curve == role))
+    }
+}
+
+impl From<Vec<Vec<String>>> for MadeRoles {
+    fn from(roles: Vec<Vec<String>>) -> Self {
+        Self { roles, drawn_by: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for MadeRoles {
+    type Target = Vec<Vec<String>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.roles
+    }
 }
 
 /// A face a feature grew (see [`Operand::Grown`]): `F<feature>:<role>`, and `:<name>` after it,
@@ -195,9 +234,9 @@ impl Lineage {
             .operands
             .iter()
             .map(|op| match op.as_ref() {
-                Operand::Made(roles) => Arc::new(Operand::CopiedTool { roles: roles.clone(), feature, instance, source: source.clone() }),
+                Operand::Made(roles) => Arc::new(Operand::CopiedTool { roles: roles.to_vec(), feature, instance, source: source.clone() }),
                 // A sheet's faces are named by what made them in the sheet: no copy has them.
-                Operand::Grown { faces, .. } => Arc::new(Operand::Made(vec![Vec::new(); faces.len()])),
+                Operand::Grown { faces, .. } => Arc::new(Operand::Made(vec![Vec::new(); faces.len()].into())),
                 Operand::Rebuilt { roles, feature: built } => {
                     Arc::new(Operand::CopiedTool { roles: roles.clone(), feature: *built, instance, source: source.clone() })
                 }
@@ -275,7 +314,7 @@ impl Lineage {
     /// cut by it reports where its edges went, and a lineage without them could not take that in,
     /// leaving the whole result to be named from geometry (a modelled Thread, #18460).
     pub(crate) fn unnamed(tool: &Body) -> Lineage {
-        Lineage::of(tool, Operand::Made(vec![Vec::new(); tool.face_count()]))
+        Lineage::of(tool, Operand::Made(vec![Vec::new(); tool.face_count()].into()))
     }
 
     /// A modelled thread's groove `tool`: one screw sweep's square ends named `start` and `end`,
@@ -286,7 +325,7 @@ impl Lineage {
     /// stays unnamed.
     pub(crate) fn groove(tool: &Body) -> Lineage {
         let roles = tool.history().and_then(|history| ProfileRoles::swept(None, None).of(history)).filter(|roles| roles.len() == tool.face_count());
-        roles.map_or_else(|| Lineage::unnamed(tool), |roles| Lineage::of(tool, Operand::Made(roles)))
+        roles.map_or_else(|| Lineage::unnamed(tool), |roles| Lineage::of(tool, Operand::Made(roles.into())))
     }
 
     /// The lineages of `pieces`, the lumps of `whole` (whose lineage is `lineage`): their faces
@@ -331,8 +370,8 @@ impl Lineage {
         for operand in &mut self.operands {
             match operand.as_ref() {
                 Operand::Made(roles) => {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
-                    *operand = Arc::new(Operand::Made(roles));
+                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect::<Vec<_>>();
+                    *operand = Arc::new(Operand::Made(roles.into()));
                 }
                 Operand::Stage(stage) => {
                     let mut lineage = stage.lineage.clone();
@@ -373,13 +412,13 @@ impl Traced {
     /// geometry, those of the bodies it is combined with by their history.
     pub fn unnamed(body: Body) -> Traced {
         let roles = vec![Vec::new(); body.face_count()];
-        Traced { lineage: Some(Lineage::of(&body, Operand::Made(roles))), body, recipe: None }
+        Traced { lineage: Some(Lineage::of(&body, Operand::Made(roles.into()))), body, recipe: None }
     }
 
     /// A body the feature built, its faces' roles given (one per face), else not known.
     pub fn made(body: Body, roles: Option<Vec<Vec<String>>>) -> Traced {
         match roles.filter(|r| r.len() == body.face_count()) {
-            Some(roles) => Traced { lineage: Some(Lineage::of(&body, Operand::Made(roles))), body, recipe: None },
+            Some(roles) => Traced { lineage: Some(Lineage::of(&body, Operand::Made(roles.into()))), body, recipe: None },
             None => Traced::unnamed(body),
         }
     }
@@ -390,8 +429,8 @@ impl Traced {
         if let (Some(prefix), Some(lineage)) = (prefix, self.lineage.as_mut()) {
             for operand in &mut lineage.operands {
                 if let Operand::Made(roles) = operand.as_ref() {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
-                    *operand = Arc::new(Operand::Made(roles));
+                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect::<Vec<_>>();
+                    *operand = Arc::new(Operand::Made(roles.into()));
                 }
             }
         }
@@ -433,7 +472,7 @@ impl Traced {
         if let Some(lineage) = self.lineage.as_mut() {
             for operand in &mut lineage.operands {
                 let renamed = match operand.as_ref() {
-                    Operand::Made(roles) if was_numbered(feature) => Operand::Made(numbered(roles)),
+                    Operand::Made(roles) if was_numbered(feature) => Operand::Made(numbered(roles).into()),
                     // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
                     Operand::CopiedTool { roles, feature, instance, source } if was_numbered(*feature) => {
                         Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance, source: source.clone() }
@@ -462,7 +501,7 @@ impl Traced {
                 .operands
                 .iter()
                 .map(|op| match op.as_ref() {
-                    Operand::CopiedTool { roles, .. } => Arc::new(Operand::Made(vec![Vec::new(); roles.len()])),
+                    Operand::CopiedTool { roles, .. } => Arc::new(Operand::Made(vec![Vec::new(); roles.len()].into())),
                     _ => op.clone(),
                 })
                 .collect();
@@ -514,7 +553,7 @@ impl Traced {
                 .operands
                 .iter()
                 .map(|op| match op.as_ref() {
-                    Operand::Made(roles) => Arc::new(Operand::Rebuilt { roles: roles.clone(), feature }),
+                    Operand::Made(roles) => Arc::new(Operand::Rebuilt { roles: roles.to_vec(), feature }),
                     _ => op.clone(),
                 })
                 .collect();
@@ -571,6 +610,10 @@ pub(crate) struct ProfileRoles<'a> {
     /// The region the body was built from, in the sketch's coordinates; its segments (outer loop,
     /// then holes) number [`FaceOrigin::Profile`].
     pub region: Option<&'a Region2>,
+    /// The curves each segment of `region` was drawn by, as the profile search followed them
+    /// ([`solidcraft_sketch::merge_profiles`]); empty where not known. They say what drew a segment
+    /// no curve is found under: the search closes a corner onto a node a few nanometres off a curve.
+    pub drawn_by: &'a [Vec<String>],
     /// The start and end caps' roles (`None`: not known).
     pub caps: [Option<String>; 2],
     /// The other names each cap answers to: the name the cap had before the extrude's direction
@@ -599,6 +642,12 @@ impl<'a> ProfileRoles<'a> {
     /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
     /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
+        self.roles(history, &[])
+    }
+
+    /// [`ProfileRoles::of`], a segment no curve is found under having the roles of the curves in
+    /// `followed`, by segment.
+    fn roles(&self, history: &History, followed: &[Vec<String>]) -> Option<Vec<Vec<String>>> {
         if history.operands != 0 {
             return None;
         }
@@ -606,8 +655,8 @@ impl<'a> ProfileRoles<'a> {
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
         let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
-        let curve = |segment: usize| -> Vec<String> {
-            let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
+        let curve = |k: usize| -> Vec<String> {
+            let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(k)) else { return Vec::new() };
             let mut drawn: Vec<String> = curves.find_all_along(segment).into_iter().map(|id| format!("side:{id}")).collect();
             if drawn.is_empty() {
                 drawn.extend(curves.find_free_form(segment).map(|id| format!("side:{id}")));
@@ -624,6 +673,7 @@ impl<'a> ProfileRoles<'a> {
                     }
                     found
                 }
+                None if drawn.is_empty() => followed.get(k).into_iter().flatten().map(|id| format!("side:{id}")).collect(),
                 _ => drawn,
             }
         };
@@ -662,7 +712,7 @@ impl<'a> ProfileRoles<'a> {
     /// A body swept from a profile (revolve, sweep, loft): its sides named by the sketch curves,
     /// its caps `start` and `end`.
     pub fn swept(sketch: Option<&'a SolvedSketch>, region: Option<&'a Region2>) -> ProfileRoles<'a> {
-        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: Default::default(), thin: None }
+        ProfileRoles { sketch, region, drawn_by: &[], caps: [Some("start".into()), Some("end".into())], cap_synonyms: Default::default(), thin: None }
     }
 
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named
@@ -672,7 +722,22 @@ impl<'a> ProfileRoles<'a> {
             Some(built) => built_history(&body, built),
             None => body.history().cloned(),
         };
-        Traced::made(body, history.and_then(|h| self.of(&h)))
+        let roles = history.as_ref().and_then(|h| self.of(h));
+        // What drew the faces left without a role.
+        let certified = !self.drawn_by.is_empty() && self.sketch.is_some_and(crate::config::ExactSketchCurves::certifies);
+        let unnamed = certified && roles.as_ref().is_some_and(|roles| roles.iter().any(Vec::is_empty));
+        let drawn_by = history.as_ref().filter(|_| unnamed).and_then(|h| self.roles(h, self.drawn_by));
+        let mut made = Traced::made(body, roles);
+        if let (Some(drawn_by), Some(lineage)) = (drawn_by, made.lineage.as_mut()) {
+            for operand in &mut lineage.operands {
+                if let Operand::Made(roles) = operand.as_ref()
+                    && roles.len() == drawn_by.len()
+                {
+                    *operand = Arc::new(Operand::Made(MadeRoles::drawn(roles.to_vec(), drawn_by.clone())));
+                }
+            }
+        }
+        made
     }
 }
 
