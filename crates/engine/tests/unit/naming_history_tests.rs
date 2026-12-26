@@ -2378,6 +2378,37 @@ fn an_edge_beside_a_round_follows_when_the_numbered_face_the_round_is_on_is_spli
     assert_eq!(reselect(&s, "Corner").as_deref(), Some(saved.as_str()), "{:?}", error(&s, "Corner"));
 }
 
+/// A block with a notch, three rounds meeting at a corner, and the ball between them deleted.
+fn block_without_its_corner_ball(length: f64, notch: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block", "name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 3, "width": 3, "height": 20, "corner": [notch, 5, 5], "operation": "cut", "targets": ["Block"], "name": "Notch"}),
+    );
+    let edges = json!([[length, 20, 5], [length / 2.0, 20, 10], [length, 10, 10]]);
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "tangent_chain": false, "name": "Rounds"}));
+    let off = 1.0 - 1.0 / 3f64.sqrt();
+    run(&mut s, "face.delete", json!({"faces": [[length - off, 20.0 - off, 10.0 - off]], "name": "Ball"}));
+    s
+}
+
+/// The ball where three rounds meet is named after one of them, the first in the kernel's order.
+/// An edit that changes that order names it after another: it is still found, also where the
+/// edit moved it away from the point it was picked at.
+#[test]
+fn a_corner_ball_is_found_when_an_edit_names_it_after_another_of_its_rounds() {
+    let name = |s: &Session| s.doc.features.last().unwrap().face_names[0].clone();
+    let mut s = block_without_its_corner_ball(20.0, 5.0);
+    let built = block_without_its_corner_ball(24.0, -1.0);
+    assert_ne!(name(&s).split_once('#').unwrap().0, name(&built).split_once('#').unwrap().0);
+    run(&mut s, "timeline.edit", json!({"feature": "Notch", "set": {"corner": [-1, 5, 5]}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": 24}}));
+    assert_eq!(s.doc.features.last().and_then(|f| error(&s, &f.name)), None);
+    assert!(has_volume(&s, "Block", volume_of(&built, "Block")), "{} instead of {}", volume_of(&s, "Block"), volume_of(&built, "Block"));
+}
+
 /// The volume of body `name` (0 when there is none).
 fn volume_of(s: &Session, name: &str) -> f64 {
     s.model.state().body(name).map_or(0.0, |b| solidcraft_kernel::measure(&b.body).unwrap().volume)
