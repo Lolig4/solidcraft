@@ -2338,6 +2338,46 @@ fn a_round_on_a_numbered_edge_follows_when_its_numbered_face_is_split_again() {
     assert_eq!(reselect(&s, "Round").as_deref(), Some(saved.as_str()), "{:?}", error(&s, "Round"));
 }
 
+/// The disc of [`round_on_the_rim_of_a_numbered_piece`] with a pocket in the numbered piece in
+/// place of the notch: a round on a rim edge of the pocket, and one up the pocket's corner that
+/// ends on that round. `x`: where the pocket starts.
+fn round_beside_a_round_on_a_numbered_piece(hole: f64, x: f64) -> Session {
+    let mut s = crate::session();
+    let up = [0, 0, 1];
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": up, "radius": 20, "height": 10, "body_name": "Disc"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, -30, 12], "axis": [0, 1, 0], "radius": 8, "height": 60, "operation": "cut", "name": "Trough"}));
+    run(&mut s, "solid.cylinder", json!({"base": [14, 0, 5], "axis": up, "radius": hole, "height": 20, "operation": "cut", "name": "Hole"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 3, "width": 3, "height": 9, "corner": [x, 10.5, 6], "operation": "cut", "targets": ["Disc"], "name": "Pocket"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[x + 3.0, 12, 10]], "radius": 1, "tangent_chain": false, "name": "Rim"}));
+    // The middle of the arc the rim's round ends in on the pocket's wall.
+    let off = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "solid.fillet", json!({"edges": [[x + 3.0 + off, 10.5, 10.0 - off]], "radius": 0.5, "name": "Corner"}));
+    s
+}
+
+/// A round on a numbered piece of a face is named after that piece, and so are its edges. An
+/// upstream edit that cuts the piece in two changes the number inside the round's name: an edge
+/// beside the round is still the one its point lies on; where that is on none, it stays lost.
+#[test]
+fn an_edge_beside_a_round_follows_when_the_numbered_face_the_round_is_on_is_split_again() {
+    let mut s = round_beside_a_round_on_a_numbered_piece(3.0, 10.0);
+    let name = |s: &Session| s.doc.features.iter().find(|f| f.name == "Corner").unwrap().edge_names[0].clone();
+    let saved = name(&s);
+    assert!(saved.contains(":blend(") && saved.contains(":top#") && !saved.contains('['), "{saved}");
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"radius": "8"}}));
+    assert_eq!((error(&s, "Rim"), error(&s, "Corner")), (None, None));
+    let built = round_beside_a_round_on_a_numbered_piece(8.0, 10.0);
+    assert_ne!(name(&built), saved);
+    assert!(has_volume(&s, "Disc", volume_of(&built, "Disc")), "{} instead of {}", volume_of(&s, "Disc"), volume_of(&built, "Disc"));
+    // The rim's round takes in more of the corner: the point is on no edge beside it any more.
+    run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": "2"}}));
+    assert_eq!(reselect(&s, "Corner").as_deref(), Some(saved.as_str()), "{:?}", error(&s, "Corner"));
+}
+
 /// The volume of body `name` (0 when there is none).
 fn volume_of(s: &Session, name: &str) -> f64 {
     s.model.state().body(name).map_or(0.0, |b| solidcraft_kernel::measure(&b.body).unwrap().volume)

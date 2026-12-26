@@ -544,6 +544,7 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
             .or_else(|| recover_misnumbered_side_edge(b, name, near))
             .or_else(|| recover_numbered_edge_of_split_face(b, name, near))
+            .or_else(|| recover_edge_beside_round_on_split_piece(b, name, near))
             .or_else(|| recover_positional_edge(b, name, near))
             .or_else(|| recover_numbered_rib_edge(b, name, near))
             .or_else(|| recover_edge_past_coplanar_strip(b, name, near))
@@ -887,6 +888,66 @@ fn numbered_piece_of(own: &str, saved: &str) -> bool {
     let ((own, here), (saved, at)) = (crate::history_names::instance_suffix(&own), crate::history_names::instance_suffix(&saved));
     let numbered = |n: &str| n.rsplit_once('#').is_some_and(|(_, k)| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()));
     here == at && own != saved && numbered(saved) && crate::history_names::descends(own, saved)
+}
+
+/// Whether face name `own` is a face made after a piece of a face `saved` was made after: a round
+/// on an edge of `F4:top#2`, `F6:blend(F4:side:a|F4:top#2)`, is `F6:blend(F4:side:a|F4:top#2#1)`
+/// once a cut before it leaves that piece in two that only numbers tell apart, and so is a round
+/// beside that round. Everything else in the two names is the same.
+fn made_after_numbered_piece_of(own: &str, saved: &str) -> bool {
+    use crate::persistent_name::{Base, FaceName, Rounds};
+    /// Whether they are one face but for such pieces; `false` in `split` where there is none.
+    fn same(own: &FaceName, saved: &FaceName, split: &mut bool) -> bool {
+        if own == saved {
+            return true;
+        }
+        if own.suffixes == saved.suffixes
+            && let (Base::Blend { feature: f, rounds: Rounds::Edge(a) }, Base::Blend { feature: g, rounds: Rounds::Edge(b) }) =
+                (&own.base, &saved.base)
+        {
+            return f == g && a.tie == b.tie && a.faces.len() == b.faces.len() && a.faces.iter().zip(&b.faces).all(|(a, b)| same(a, b, split));
+        }
+        let piece = numbered_piece_of(&own.to_string(), &saved.to_string());
+        *split |= piece;
+        piece
+    }
+    let (Ok(own), Ok(saved)) = (FaceName::parse(own), FaceName::parse(saved)) else { return false };
+    let mut split = false;
+    matches!(saved.base, Base::Blend { .. }) && same(&own, &saved, &mut split) && split
+}
+
+/// The edge of a body whose cut left a numbered piece of a face in several (`F4:top#2` now
+/// `F4:top#2#1`), where the saved name lies beside a face made after that piece: the piece's number
+/// stands inside the round's name, which no face has any more. Each side must be the saved face, or
+/// one made after a piece of it ([`made_after_numbered_piece_of`]); a side that is a numbered piece
+/// itself may be split the same way. Of those edges the saved point decides: the one whose exact
+/// curve it lies on, within a pick's reach. None or several, and the name asks to be picked again.
+fn recover_edge_beside_round_on_split_piece(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() || !name.contains(":blend") {
+        return None;
+    }
+    let wanted = strip_edge_number(name);
+    let parts = split_top_level_bars(wanted);
+    let [x, y] = parts.as_slice() else { return None };
+    let faces = naming::names(b);
+    // Whether a face is the one named, or made after a piece of it (`true`).
+    let side = |f: u32, n: &str| -> Option<bool> {
+        let own = faces.faces.get(f as usize)?;
+        if made_after_numbered_piece_of(own, n) {
+            return Some(true);
+        }
+        let same = crate::history_names::matches(&faces, f as usize, n) == Some(Match::Exact) || numbered_piece_of(own, n);
+        same.then_some(false)
+    };
+    let between = |p: u32, q: u32| side(p, x).zip(side(q, y)).is_some_and(|(p, q)| p || q);
+    let reach = pick_reach(b);
+    let topology = b.body.topology();
+    let mut on = (0..topology.edge_count()).filter(|&i| {
+        let Some([p, q]) = topology.edge_face_pair(i) else { return false };
+        (between(p, q) || between(q, p)) && solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach)
+    });
+    let edge = on.next().filter(|_| on.next().is_none())?;
+    Some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
 /// Find a saved edge between a face and a fillet's or chamfer's face whose name, in the older
