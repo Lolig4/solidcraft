@@ -14,10 +14,9 @@ mod common;
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
-use common::{edge_at, kernel_copy};
-use solidcore::math::Point2;
-use solidcore::topology::{edge, edgeuse::p1 as eu};
+use common::{all_fixes, edge_at};
 use solidcore_ops::blend::{blend, Blend, Corners};
+use solidcore_ops::record_check::agreement;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{Body, CheckLevel};
 
@@ -62,40 +61,14 @@ fn plate(corner: f64, past: f64) -> Body {
     .unwrap()
 }
 
-/// The farthest any use's trim, on its face, stands from its edge at the same parameter, less
-/// the edge's tolerance, over 32 steps of every edge; and how many trims were measured.
-fn worst_past_tolerance(b: &Body) -> (f64, usize) {
-    let (k, brep) = kernel_copy(b);
-    let (mut worst, mut measured) = (f64::NEG_INFINITY, 0);
-    for &e in brep.edge_list() {
-        let ivl = edge::interval(&brep, e).unwrap();
-        let tolerance = edge::tolerance(&brep, e).unwrap();
-        let curve = edge::curve(&brep, e).unwrap().unwrap();
-        for u in edge::edgeuses(&brep, e, None, None).unwrap() {
-            let Some(uv) = brep.edgeuse(u).unwrap().uv_trim_curve.as_ref() else {
-                continue;
-            };
-            let face = eu::face(&brep, u).unwrap().unwrap();
-            let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
-            for i in 0..=32 {
-                let t = ivl.evaluate(f64::from(i) / 32.0);
-                let p = uv.evaluate_point(&k, t).unwrap();
-                let on = surface.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
-                let off = on.distance(curve.evaluate_point(&k, t).unwrap());
-                worst = f64::max(worst, off - tolerance);
-            }
-            measured += 1;
-        }
-    }
-    (worst, measured)
-}
-
-/// The top's long side, picked on its own, takes the arc and the short side with it. Every trim
-/// of the result lies on its edge within the edge's tolerance, and the volume is the round's
+/// The top's long side, the arc and the short side rounded together. Every trim of the body's own
+/// record lies on its edge within the edge's tolerance (not a copy read back from `.smb` bytes:
+/// reading widens an edge's tolerance to what its trims need), and the volume is the round's
 /// section taken along the three edges (Pappus round the corner), which the bend changes by less
 /// than its own size.
 #[test]
 fn a_section_shared_across_a_slight_bend_lies_on_both_rounds() {
+    all_fixes();
     for (corner, round) in [(2.0, 1.0), (5.0, 1.5), (3.0, 2.0)] {
         for past in [0.0, 6e-4, 1.5e-3, 3e-3] {
             let b = plate(corner, past);
@@ -128,12 +101,8 @@ fn a_section_shared_across_a_slight_bend_lies_on_both_rounds() {
                 "corner {corner} past {past}: took {took}, not {}",
                 area * along
             );
-            let (worst, measured) = worst_past_tolerance(&b);
-            assert!(measured > 20, "only {measured} trims measured");
-            assert!(
-                worst <= 0.0,
-                "corner {corner} past {past}: a trim is {worst} past its edge's tolerance"
-            );
+            let (record, _) = b.to_record().unwrap();
+            agreement(&record).unwrap_or_else(|e| panic!("corner {corner} past {past}: {e}"));
         }
     }
 }
