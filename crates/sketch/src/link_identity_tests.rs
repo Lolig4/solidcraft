@@ -3116,3 +3116,55 @@ fn two_edges_of_one_pair_of_faces_are_told_apart_by_their_neighbours() {
     assert_eq!(ends_of(&sk, &ids[2]), [Vec2::new(9.0, 6.0), Vec2::new(10.0, 6.0)]);
     assert_eq!(ends_of(&sk, &ids[6]), [Vec2::new(0.0, 6.0), Vec2::new(7.0, 6.0)]);
 }
+
+/// The outline of a plate with a slot, each with a flat arc for its left side, the slot's arc 2 to
+/// the right of the plate's. Both arcs are `high` and stand out by 2.
+fn bowed(high: f64) -> (Vec<LinkGeom>, Vec<String>, Vec<Vec<String>>) {
+    let radius = (high * high / 4.0 + 4.0) / 4.0;
+    let mut geom = Vec::new();
+    for (x, right, rim) in [(0.0, 55.0, 4.0), (2.0, 11.0, 2.0)] {
+        let (low, top) = (Vec2::new(x, 4.0), Vec2::new(x, 4.0 + high));
+        geom.push(LinkGeom::Arc { c: Vec2::new(x - 2.0 + radius, 4.0 + high / 2.0), a: top, b: low });
+        let corners =
+            [low, Vec2::new(x, 4.0 - rim), Vec2::new(right, 4.0 - rim), Vec2::new(right, 4.0 + high + rim), Vec2::new(x, 4.0 + high + rim), top];
+        geom.extend(corners.windows(2).map(|w| LinkGeom::Line(w[0], w[1])));
+    }
+    let names: Vec<String> = (0..geom.len()).map(|i| format!("F1:start|F1:side:c{i}")).collect();
+    let sides = (0..geom.len()).map(|i| vec![format!("F1:side:c{i}")]).collect();
+    (geom, names, sides)
+}
+
+#[test]
+fn an_arcs_centre_goes_with_its_arc_and_not_to_the_nearest_centre() {
+    let (geom, names, sides) = bowed(47.0);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_sources(&link, &geom, &names, &sides);
+    let centre = |sk: &Sketch, id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Arc { c, .. } => c,
+        ref other => panic!("{other:?}"),
+    };
+    let ids = curve_ids(&sk, &link);
+    let own: Vec<usize> = [0, 6]
+        .map(|k| {
+            let q = centre(&sk, &ids[k]);
+            let p = sk.add_point(sk.points[q].pos, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p, q }, None).unwrap();
+            p
+        })
+        .to_vec();
+    let own: Vec<String> = own.into_iter().map(|p| sk.points[p].id.clone()).collect();
+    // Longer by 0.5, which moves the centres by about 3, and with a hole more, so it is laid out again.
+    let (mut geom, mut names, mut sides) = bowed(47.5);
+    geom.push(LinkGeom::Circle(Vec2::new(30.0, 30.0), 3.0));
+    names.push("F1:start|F2:side:h".into());
+    sides.push(vec!["F2:side:h".into()]);
+    let update = sk.update_link_sided(&link, &geom, &names, &sides, &[]).unwrap();
+    assert!(update.rebuilt && update.dropped.is_empty(), "{:?}", update.dropped);
+    assert!(solve(&mut sk).ok());
+    let radius = (47.5f64 * 47.5 / 4.0 + 4.0) / 4.0;
+    for (point, x) in own.iter().zip([0.0, 2.0]) {
+        let at = sk.points[sk.point_index(point).unwrap()].pos;
+        assert!(at.dist(Vec2::new(x - 2.0 + radius, 27.75)) < 1e-6, "{at:?}");
+    }
+}

@@ -495,7 +495,8 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
 /// moved it and whatever lies where it was. When two lines no longer meet, as one of them goes on
 /// as another face's edge (a wall made taller by a second wall flush with it), it is the end
 /// of one that lies on the line of the other, when only one end does. Any other corner keeps its
-/// match by place, unless that is where a known corner is now.
+/// match by place, unless that is where a known corner is now. So does the centre of a round curve
+/// whose edge is known.
 fn corner_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
     let ends = |c: &LCurve| match *c {
         LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) if a != b => Some([a, b]),
@@ -532,6 +533,24 @@ fn corner_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
         {
             known.insert(p, q);
             *count.entry(q).or_default() += 1;
+        }
+    }
+    // The centre of a round curve goes where that curve's centre is now, not to the nearest one: a
+    // flat arc's centre moves far when the arc gets a little longer, past that of the arc beside it.
+    let mut centres: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (k, (j, _)) in identities {
+        if let (Some(LCurve::Arc(was, ..)), Some(LCurve::Arc(now, ..))) | (Some(LCurve::Circle(was, _)), Some(LCurve::Circle(now, _))) =
+            (cur.get(*k), lay.curves.get(*j))
+        {
+            centres.entry(*was).or_default().insert(*now);
+        }
+    }
+    for (was, now) in centres {
+        if let (Some(q), 1) = (now.first(), now.len())
+            && !known.contains_key(&was)
+        {
+            known.insert(was, *q);
+            *count.entry(*q).or_default() += 1;
         }
     }
     known.retain(|_, q| count.get(q) == Some(&1));
