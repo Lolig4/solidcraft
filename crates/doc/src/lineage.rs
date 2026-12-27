@@ -183,6 +183,12 @@ pub(crate) struct Lineage {
     /// round is the one the feature was asked for, so its face answers to a name with that edge
     /// too ([`crate::history_names`]). Only the feature's own step has them, as `pieces`.
     pub(crate) replaced: Vec<(usize, String)>,
+    /// The edges the feature blended because a picked edge came apart with a face merged from
+    /// several (see [`crate::EdgeRef::merged`]), known by the names of the merged faces: each by its
+    /// index in the one body the feature blended, with the saved name of the picked edge it is a
+    /// part of. The ball where such rounds meet answers to the name with the picked edges too. Only
+    /// the feature's own step has them, as `pieces`.
+    pub(crate) parts: Vec<(usize, String)>,
 }
 
 impl Lineage {
@@ -199,7 +205,14 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None, replaced: Vec::new() }
+        Lineage {
+            history: History::identity(body),
+            operands: vec![Arc::new(operand)],
+            cap_pieces: Vec::new(),
+            pieces: None,
+            replaced: Vec::new(),
+            parts: Vec::new(),
+        }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -223,7 +236,14 @@ impl Lineage {
             return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, replaced: Vec::new() })
+        (history.operands == operands.len()).then_some(Lineage {
+            history,
+            operands,
+            cap_pieces: Vec::new(),
+            pieces: None,
+            replaced: Vec::new(),
+            parts: Vec::new(),
+        })
     }
 
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
@@ -248,7 +268,14 @@ impl Lineage {
                 _ => op.clone(),
             })
             .collect();
-        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None, replaced: Vec::new() }
+        Lineage {
+            history: self.history.clone(),
+            operands,
+            cap_pieces: self.cap_pieces.clone(),
+            pieces: None,
+            replaced: Vec::new(),
+            parts: Vec::new(),
+        }
     }
 
     /// What the body this is the lineage of is a copy or a change of: its first operand, through
@@ -354,6 +381,7 @@ impl Lineage {
                     cap_pieces: Vec::new(),
                     pieces: None,
                     replaced: Vec::new(),
+                    parts: Vec::new(),
                 })
             })
             .collect()
@@ -376,6 +404,7 @@ impl Lineage {
                     cap_pieces: Vec::new(),
                     pieces: None,
                     replaced: Vec::new(),
+                    parts: Vec::new(),
                 })
             })
             .collect()
@@ -613,7 +642,7 @@ impl Traced {
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
-            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, replaced: Vec::new() })
+            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, replaced: Vec::new(), parts: Vec::new() })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
@@ -1265,6 +1294,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         cap_pieces: Vec::new(),
                         pieces: None,
                         replaced: Vec::new(),
+                        parts: Vec::new(),
                     }
                 }
             };
@@ -1362,6 +1392,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
             cap_pieces,
             pieces: None,
             replaced: Vec::new(),
+            parts: Vec::new(),
         });
     };
     // A face grown from faces of the body as the feature found it is named after their names;
@@ -1400,7 +1431,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
     operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, unnamed_before }));
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, replaced: Vec::new() })
+    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, replaced: Vec::new(), parts: Vec::new() })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces
