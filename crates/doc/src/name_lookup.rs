@@ -661,6 +661,83 @@ pub(crate) fn parts_by_merged_faces(b: &ModelBody, name: &str, merged: &[Vec<Str
     parts
 }
 
+/// The rounds on body `b` that the round stored as `name` came apart into, when an edit parted the
+/// edge its blend was picked on: the one that kept the name, and those of the edge's other parts,
+/// known by the merged faces the blend saved with its pick ([`merged_beside`]). Empty where they
+/// are not two rounds at least. A name with what tells a piece apart says which round it means
+/// ([`told_from_parts`]), and a part the blend has a pick of its own for is that pick's round.
+pub(crate) fn rounds_of_parted_edge(doc: &crate::Document, b: &ModelBody, name: &str) -> Vec<usize> {
+    let round = |name: &str| -> Option<(u64, String, String, String)> {
+        let now = crate::persistent_name::written_now(name);
+        let (now, copy) = crate::history_names::instance_suffix(&now);
+        let maker = crate::persistent_name::made_by(now)?;
+        now.strip_prefix(&format!("F{maker}:blend("))?;
+        let (a, b) = naming::blend_sides(now)?;
+        Some((maker, a.to_string(), b.to_string(), copy.to_string()))
+    };
+    if b.body.is_mesh() || crate::piece_names::parent_piece(crate::history_names::instance_suffix(name).0).is_some() {
+        return Vec::new();
+    }
+    let Some((maker, x, y, copy)) = round(name) else { return Vec::new() };
+    let Some(blend) = doc.feature(maker) else { return Vec::new() };
+    let edge = format!("{x}|{y}");
+    let merged = blend.edge_names.iter().zip(&blend.edge_refs).find(|(n, r)| **n == edge && r.merged.iter().any(|m| !m.is_empty()));
+    let Some((_, crate::EdgeRef { merged, .. })) = merged else { return Vec::new() };
+    let side = |own: &str, others: &[String], n: &str| {
+        let is = |face: &str| crate::history_names::descends(n, face);
+        if is(own) { Some(false) } else { others.iter().any(|o| is(o)).then_some(true) }
+    };
+    let faces = naming::names(b);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let mut parts = Vec::new();
+    let mut found = Vec::new();
+    // The rounds by the edge each is of: a round cut in pieces is one round still.
+    let mut rounds: std::collections::BTreeSet<(String, String)> = Default::default();
+    for (f, own) in faces.faces.iter().enumerate() {
+        // The ball between several rounds is named after one of them, and is none.
+        let aliases = faces.info.get(f).map_or(&[][..], |i| &i.aliases);
+        if crate::piece_names::piece_parts(own).is_some_and(|(_, around)| !around.is_empty() && around.iter().all(|n| aliases.iter().any(|a| a == n)))
+        {
+            continue;
+        }
+        let Some((made_by, c, d, at)) = round(own) else { continue };
+        if made_by != maker || at != copy {
+            continue;
+        }
+        let pair = side(&x, &merged[0], &c).zip(side(&y, &merged[1], &d)).or_else(|| side(&x, &merged[0], &d).zip(side(&y, &merged[1], &c)));
+        let part =
+            pair.is_some_and(|(p, q)| p || q) && !blend.edge_names.iter().any(|n| strip_edge_number(n) == strip_edge_number(&format!("{c}|{d}")));
+        if part {
+            parts.push(f);
+        }
+        if part || crate::history_names::matches_read(&faces, f, name, wanted.as_ref()).is_some_and(exactly) {
+            found.push(f);
+            rounds.insert((c, d));
+        }
+    }
+    if parts.is_empty() || rounds.len() < 2 { Vec::new() } else { found }
+}
+
+/// The name a pick of round face `name` on body `b` is stored by. Where it is one of several rounds
+/// an edge came apart into and has the name the whole round had ([`rounds_of_parted_edge`]), the
+/// name gets a face around it that no other of them has, so it says which one was picked.
+pub(crate) fn told_from_parts(doc: &crate::Document, b: &ModelBody, name: &str) -> Option<String> {
+    let rounds = rounds_of_parted_edge(doc, b, name);
+    let faces = naming::names(b);
+    let own = *rounds.iter().find(|&&f| faces.faces.get(f).is_some_and(|n| n == name))?;
+    let bounds = |f: usize| faces.info.get(f).map(|i| &i.bounds);
+    let others: Vec<_> = rounds.iter().filter(|&&f| f != own).filter_map(|&f| bounds(f)).collect();
+    let (whole, copy) = crate::history_names::instance_suffix(name);
+    let sides = naming::blend_sides(whole).map(|(a, b)| [strip_piece(a), strip_piece(b)])?;
+    let mut apart: Vec<&String> = bounds(own)?.iter().filter(|n| !others.iter().any(|o| o.contains(*n))).collect();
+    // A side of its own edge first: the round lies beside it wherever an edit leaves it.
+    apart.sort_by_key(|n| !sides.contains(&n.as_str()));
+    let told = format!("{whole}#[{}]{copy}", apart.first()?);
+    let wanted = crate::persistent_name::FaceName::parse(&told).ok();
+    let finds = |f: usize| crate::history_names::matches_read(&faces, f, &told, wanted.as_ref()).is_some_and(exactly);
+    ((0..faces.faces.len()).filter(|&f| finds(f)).eq([own])).then_some(told)
+}
+
 /// The number of face `name` names on body `b` by position (`<body>:face:<k>`): a body past the
 /// naming depth limit whose history does not name its faces names them so, and every body past it
 /// did in designs saved before (see `naming::names`). `None` for any other name.

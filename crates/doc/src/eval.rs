@@ -12289,6 +12289,7 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
             DocError::Kernel(K::Invalid(_) | K::ProfileCrossesAxis { .. } | K::TooLarge(_) | K::WallFolds { .. })
                 | DocError::Unknown(_)
                 | DocError::Reselect { .. }
+                | DocError::PartedRound { .. }
                 | DocError::LostProjections { .. }
         )
 }
@@ -32583,6 +32584,17 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             continue;
         }
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
+        // A picked round that came apart into several: the one that kept its name is not the picked
+        // one more than the others are.
+        if matches!(f.kind, FeatureKind::DeleteFace { .. }) {
+            for b in input.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name)) {
+                let rounds = crate::name_lookup::rounds_of_parted_edge(doc, b, n);
+                if !rounds.is_empty() {
+                    let at = rounds.iter().map(|&face| crate::naming::face_spot(b, face).map_or(from, |spot| spot.point)).collect();
+                    return Err(DocError::PartedRound { feature: String::new(), reference: n.clone(), at });
+                }
+            }
+        }
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
         // A face changed in place (Transform Face, Convert to NURBS) is found only on its own body:
         // a name another body took over must not move the pick to a point that picks some other
@@ -44590,6 +44602,15 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         if matches!(kind, FeatureKind::OffsetFace { .. }) {
             let scope = named.as_ref().filter(|one| !one.bodies.is_empty()).unwrap_or(st);
             crate::name_lookup::name_whole_split_faces(scope, &mut names);
+        }
+        // One of the rounds a picked edge came apart into is stored as that one, not as the whole.
+        if matches!(kind, FeatureKind::DeleteFace { .. }) {
+            let scope = named.as_ref().filter(|one| !one.bodies.is_empty()).unwrap_or(st);
+            for name in &mut names {
+                if let Some(told) = scope.bodies.iter().find_map(|b| crate::name_lookup::told_from_parts(doc, b, name)) {
+                    *name = told;
+                }
+            }
         }
         return Ok(names);
     }

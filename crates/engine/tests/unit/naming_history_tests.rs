@@ -4124,3 +4124,68 @@ fn a_corner_ball_is_found_between_the_rounds_of_parted_edges() {
     change(&mut s, "step", "8 mm");
     assert_eq!((error(&s, "Rounds"), error(&s, "Ball")), (None, None));
 }
+
+/// A round along two blocks joined flush, deleted by a later step. Making one block taller parts
+/// the round's edge: there are two rounds then, one of which still has the picked one's name, and
+/// which of them the Delete Face means is not known. It says so, with where they are, instead of
+/// taking the one with the name. Either of them can be picked again, and is found from then on.
+#[test]
+fn a_deleted_round_that_came_apart_asks_to_be_picked_again() {
+    let mut s = crate::session();
+    s.set_validation(solidcraft_kernel::Validation::EachStep);
+    run(&mut s, "parameters.add", json!({"name": "step", "expression": "10 mm"}));
+    for (sketch, name, x, height) in [("S", "Block", [20, 60], json!(10)), ("T", "Beside", [0, 20], json!("step"))] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let operation = if name == "Block" { "new_body" } else { "join" };
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": height, "operation": operation, "name": name}));
+    }
+    // A round of one edge beside the other's: an edit that parts only the first leaves it be.
+    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10], [60, 15, 0]], "radius": 0.5, "name": "Rounds"}));
+    let off = 0.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    run(&mut s, "face.delete", json!({"faces": [[45, off, 10.0 - off]], "name": "Sharp"}));
+    run(&mut s, "face.delete", json!({"faces": [[60.0 - off, 15, off]], "name": "Other"}));
+    let edge = 0.25 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let whole = |step: f64| 40.0 * 30.0 * 10.0 + 20.0 * 30.0 * step;
+    let picked = |s: &Session| s.doc.features.iter().find(|f| f.name == "Sharp").unwrap().face_names[0].clone();
+    let first = picked(&s);
+    assert!(error(&s, "Sharp").is_none() && has_volume(&s, "Body1", whole(10.0)));
+    // `Beside` taller, then lower than `Block`: the round is in two, at the two heights.
+    for step in [12.0, 8.0] {
+        change(&mut s, "step", &format!("{step} mm"));
+        assert_eq!((error(&s, "Rounds"), error(&s, "Other")), (None, None), "step {step}");
+        let said = error(&s, "Sharp").unwrap_or_else(|| panic!("step {step}: nothing said"));
+        assert!(said.starts_with("Sharp: ") && said.contains(&first) && said.contains("2 faces") && said.contains("reselect it"), "{said}");
+        let heights = |z: f64| {
+            said.split('(')
+                .any(|p| p.split(')').next().unwrap().rsplit(", ").next().and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| (v - z).abs() < 0.5))
+        };
+        assert!(heights(10.0) && heights(step), "{said}");
+        change(&mut s, "step", "10 mm");
+        assert_eq!(error(&s, "Sharp"), None);
+        assert!(has_volume(&s, "Body1", whole(10.0)));
+    }
+    // Picked again, the round that kept the name and then the other one: only that one is deleted.
+    change(&mut s, "step", "12 mm");
+    let sharp = id(&s, "Sharp");
+    for (at, left) in [([45.0, off, 10.0 - off], 20.0), ([10.0, off, 12.0 - off], 40.0)] {
+        run(&mut s, "timeline.edit", json!({"feature": sharp, "set": {"faces": [at]}}));
+        assert_eq!(error(&s, "Sharp"), None, "{at:?}: {}", picked(&s));
+        assert_ne!(picked(&s), first);
+        assert!(has_volume(&s, "Body1", whole(12.0) - left * edge), "{at:?}: {}", volume_of(&s, "Body1"));
+        change(&mut s, "step", "13 mm");
+        assert_eq!(error(&s, "Sharp"), None, "{at:?}");
+        assert!(has_volume(&s, "Body1", whole(13.0) - left * edge), "{at:?}: {}", volume_of(&s, "Body1"));
+        change(&mut s, "step", "12 mm");
+    }
+    // Saved and opened again, the picks mean the same.
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&serde_json::to_string(&s.doc).unwrap()).unwrap());
+    assert_eq!(error(&reopened, "Sharp"), None);
+    assert!(has_volume(&reopened, "Body1", volume_of(&s, "Body1")));
+    // The round that kept the name is the whole round again when the edge is one again.
+    run(&mut s, "timeline.edit", json!({"feature": sharp, "set": {"faces": [[45.0, off, 10.0 - off]]}}));
+    change(&mut s, "step", "10 mm");
+    assert_eq!(error(&s, "Sharp"), None);
+    assert!(has_volume(&s, "Body1", whole(10.0)));
+}
