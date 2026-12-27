@@ -457,6 +457,11 @@ pub enum DocError {
     /// would tell the user nothing.
     #[error("{}", reselect_message(feature, reference, lost.as_deref()))]
     Reselect { feature: String, reference: String, lost: Option<String> },
+    /// A stored reference to a round whose edge an edit parted: it is several rounds now, one near
+    /// each of the points `at`, and none of them is the picked one alone. `feature` as for
+    /// `Reselect`.
+    #[error("{}", parted_round_message(feature, reference, at))]
+    PartedRound { feature: String, reference: String, at: Vec<cad_values::Vec3> },
     /// An id or index read from a body's record or a sheet's own lists names no entry there:
     /// `what` (say "face") number `index`, where the list holds `count`. The data naming it is
     /// stale or corrupt; the operation fails instead of reading past the list.
@@ -661,11 +666,12 @@ impl DocError {
         DocError::Reselect { feature: String::new(), reference: reference.into(), lost: Some(lost.into()) }
     }
 
-    /// This error, raised while feature `feature` was evaluated: a [`DocError::Reselect`] or
-    /// [`DocError::LostProjections`] names it.
+    /// This error, raised while feature `feature` was evaluated: a [`DocError::Reselect`], a
+    /// [`DocError::PartedRound`] or a [`DocError::LostProjections`] names it.
     pub fn in_feature(self, feature: &str) -> Self {
         match self {
             DocError::Reselect { feature: f, reference, lost } if f.is_empty() => DocError::Reselect { feature: feature.into(), reference, lost },
+            DocError::PartedRound { feature: f, reference, at } if f.is_empty() => DocError::PartedRound { feature: feature.into(), reference, at },
             DocError::LostProjections { feature: f, links } if f.is_empty() => DocError::LostProjections { feature: feature.into(), links },
             other => other,
         }
@@ -712,6 +718,16 @@ fn read_reselect(text: &str) -> Option<(&str, &str, Option<&str>)> {
     }
     let lost = rest.strip_prefix(RESELECT_LOST)?.strip_suffix(RESELECT_LOST_END)?;
     Some((feature, reference, Some(lost)))
+}
+
+/// What a feature says whose picked round came apart ([`DocError::PartedRound`]).
+fn parted_round_message(feature: &str, reference: &str, at: &[cad_values::Vec3]) -> String {
+    let feature = if feature.is_empty() { "this feature" } else { feature };
+    let places = at.iter().map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).collect::<Vec<_>>().join(", ");
+    format!(
+        "{feature}: the picked face `{reference}` came apart into {} faces, at {places}: which of them is meant is not known; reselect it",
+        at.len()
+    )
 }
 
 /// The feature and the reference of a [`DocError::Reselect`] message, read back from its text

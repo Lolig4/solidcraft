@@ -1,0 +1,1 @@
+make: a Delete Face whose picked round came apart into several after an edit fails and asks for the face again, where it took the round that kept the name
