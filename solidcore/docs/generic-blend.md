@@ -1300,6 +1300,25 @@ edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_nar
 past (the default of saved designs and of chamfers SolidCraft makes), it is built as below. Test:
 `blend_room.rs` `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`.
 
+The face beside the edge may also be a cylinder along the edge (a boss that meets a flat wall there
+and runs into another wall's foot further round): a round wider than it takes the cylinder's place,
+its ball tangent to the flat wall and through that foot where edges are kept, tangent to both and
+trimmed at the other wall where it rolls past (`blend::run_out::round_side`). Rounds picked together
+each keep their foot. At an end that stands under a ceiling the round stops at the ceiling's plane.
+Tests: `blend_past_curved_and_turned_walls.rs`
+`a_round_wider_than_the_cylinder_beside_it_keeps_the_next_wall_s_foot_or_rolls_past`,
+`two_rounds_beside_cylinders_each_keep_their_foot`,
+`a_round_does_not_take_a_cylinder_something_stands_on`.
+
+A concave round can be wider than the wall its edge ends at, where that wall turns away into the next
+(the foot of a wall running into a post, with another wall further back beside the post). The ball
+rolls on along the edge's line, and the fill is the air in its section up to those walls
+(`blend::run_out::plan_into_walls`). The walls are read off the outlines of the edge's two faces out
+to the contact lines, and the fill must have one face on each and no other (`RunOut::fill_faces`): a
+bore or a dent in a wall, a gap between two, or a wall too low keeps the refusal. Tests:
+`a_concave_round_wider_than_the_post_it_ends_at_runs_on_to_the_next_wall`,
+`a_concave_round_past_a_post_does_not_fill_what_the_walls_leave_open`.
+
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
 under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a

@@ -215,6 +215,7 @@ pub fn plan_past_narrow_side(
         width,
         floor_out,
         kept_face,
+        round: None,
     };
     let (mut planned, contact) = match kind {
         RunOutKind::Round => {

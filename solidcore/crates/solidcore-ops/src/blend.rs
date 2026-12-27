@@ -6733,36 +6733,44 @@ fn blend_routes(
             // side, on one in the same plane (a slab on part of a block's top; a concave round
             // whose floor goes on past the end face): the round stops at that plane. The
             // executives end a round on one face
+            // or a concave round's end runs past the wall its edge ends at, up to the next ones
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
-                let note = crate::session::note();
-                let failed = crate::session::failed_so_far();
-                match crate::attempts::run_opt("ops.blend.square_ends", || {
-                    blend_running_out(
-                        body,
-                        order,
-                        kind,
-                        edges,
-                        &each,
-                        options.contract,
-                        options.judge,
-                        RunOutPlan::SquareEnds,
-                    )
-                }) {
-                    Ok(Some(made)) => {
-                        return Ok(Blended {
-                            dropped: vec![false; edges.len()],
-                            holes: Vec::new(),
-                            made,
-                        });
-                    }
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => {
-                        return Err(e);
-                    }
-                    Ok(None) | Err(_) => {
-                        crate::session::note_back(note);
-                        crate::session::failure_back(failed);
+                for (what, which) in [
+                    ("ops.blend.square_ends", RunOutPlan::SquareEnds),
+                    ("ops.blend.into_walls", RunOutPlan::IntoWalls),
+                ] {
+                    let note = crate::session::note();
+                    let failed = crate::session::failed_so_far();
+                    match crate::attempts::run_opt(what, || {
+                        blend_running_out(
+                            body,
+                            order,
+                            kind,
+                            edges,
+                            &each,
+                            options.contract,
+                            options.judge,
+                            which,
+                        )
+                    }) {
+                        Ok(Some(made)) => {
+                            return Ok(Blended {
+                                dropped: vec![false; edges.len()],
+                                holes: Vec::new(),
+                                made,
+                            });
+                        }
+                        Err(
+                            e @ (Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::ChangedMeanwhile),
+                        ) => {
+                            return Err(e);
+                        }
+                        Ok(None) | Err(_) => {
+                            crate::session::note_back(note);
+                            crate::session::failure_back(failed);
+                        }
                     }
                 }
             }
@@ -6823,14 +6831,15 @@ fn blend_routes(
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
-            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
+            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several between flat
+            // faces roll past);
             // a whole circular rim's round or chamfer likewise, its section turned about the
             // rim's axis ([`solidcore::blend::rim_run_out`])
             if matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
                 && !any_swept(turn, edge_turns)
             {
-                let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
+                let keep_edges = options.edge_overflow.keeps_edges();
                 let note = crate::session::note();
                 let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
@@ -12153,7 +12162,7 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
+        plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_into_walls, plan_past_narrow_ends,
         plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
         plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
@@ -12198,6 +12207,10 @@ fn blend_running_out(
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
             RunOutPlan::SquareEnds => match kind {
                 RunOutKind::Round => plan_to_square_ends(k, b, &picked, each)?,
+                RunOutKind::Chamfer => None,
+            },
+            RunOutPlan::IntoWalls => match kind {
+                RunOutKind::Round => plan_into_walls(k, b, &picked, each)?,
                 RunOutKind::Chamfer => None,
             },
             RunOutPlan::ChamferCut { meeting } => match kind {
@@ -12295,6 +12308,8 @@ fn blend_running_out(
         let mut prism = Prism::of(p);
         let within = if clipped_piece.is_some() {
             clipped_piece
+        } else if p.fill_faces.is_some() {
+            crate::boolean::boolean(prism.body(p)?, source.copy()?, crate::BooleanOp::Subtract)?
         } else if p.concave {
             backed_fill(source, &prism, p)?
         } else {
@@ -12310,6 +12325,15 @@ fn blend_running_out(
             },
             None => blend_pieces(&within, p)?,
         };
+        // a fill between walls the plan knows, and nothing else in its way
+        if let Some(faces) = p.fill_faces {
+            let [fill] = pieces.as_slice() else {
+                return Ok(None);
+            };
+            if fill.to_record()?.0.faces.len() != faces {
+                return Ok(None);
+            }
+        }
         let limits = if p.has_stops() {
             read_body("blend_running_out", &snapshot, |k, b| {
                 p.limits(k, b).map(Some)
@@ -12974,6 +12998,9 @@ enum RunOutPlan {
     /// ends, where the faces there cover only part of a round's end
     /// ([`solidcore::blend::run_out::plan_to_square_ends`]).
     SquareEnds,
+    /// After the executives refused: concave rounds wider than the wall their edge ends at, which
+    /// turns into others that close them ([`solidcore::blend::run_out::plan_into_walls`]).
+    IntoWalls,
     /// After the executives refused: convex rounds wider than a face beside them whose far
     /// edge is concave, keeping that edge or rolled past it
     /// ([`solidcore::blend::run_out::plan_past_narrow_side`]).

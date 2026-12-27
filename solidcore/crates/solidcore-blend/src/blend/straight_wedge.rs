@@ -15,6 +15,7 @@
 
 use crate::blend::carried_face::{plane_normal, SQUARE};
 use crate::blend::chamfer_side::outward;
+use crate::blend::fill_past_rim::exact_ruling;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -105,6 +106,49 @@ pub(super) fn flat_wedge(
     e: EdgeId,
     tol: f64,
 ) -> Result<Option<StraightWedge>> {
+    wedge_between(k, b, e, tol, |k, b, face| {
+        Ok(plane_normal(k, b, face, tol)?.is_some())
+    })
+}
+
+/// [`flat_wedge`] of an edge between a flat face and a cylinder about an axis along the edge, or
+/// between two of either: the directions into a cylinder and its normal are those of its tangent
+/// plane at the edge, the same all along it.
+///
+/// # Errors
+/// As [`straight_wedge`].
+pub(super) fn ruled_wedge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<StraightWedge>> {
+    let along = match (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) {
+        (Some(s), Some(t)) if s != t => {
+            match (vertex::point(b, t)? - vertex::point(b, s)?).unitize() {
+                Ok(along) => along,
+                Err(_) => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    wedge_between(k, b, e, tol, |k, b, face| {
+        Ok(match exact_ruling(k, b, face)? {
+            Some(r) => r.holds(along),
+            None => plane_normal(k, b, face, tol)?.is_some(),
+        })
+    })
+}
+
+/// The wedge of `e` between two faces that `takes` lets through, each square to the edge at its
+/// middle.
+fn wedge_between(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+    takes: impl Fn(&Kernel, &Brep, FaceId) -> Result<bool>,
+) -> Result<Option<StraightWedge>> {
     let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
         return Ok(None);
     };
@@ -142,7 +186,7 @@ pub(super) fn flat_wedge(
         return Ok(None);
     }
     for (face, n) in [(f0, n0), (f1, n1)] {
-        if plane_normal(k, b, face, tol)?.is_none() || n.dot(along).abs() > SQUARE {
+        if !takes(k, b, face)? || n.dot(along).abs() > SQUARE {
             return Ok(None);
         }
     }

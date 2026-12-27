@@ -39,6 +39,9 @@
 //! in such a plane covers only part of the round's end: a slab on part of a block's top, or a
 //! concave round whose floor goes on past the end face.
 //!
+//! [`plan_into_walls`] plans a concave round wider than the wall its edge ends at, where that wall
+//! turns into others: the fill runs on along the edge's line until they close it.
+//!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
 //! coves split between a block and an upright on it among them), the part within a slab just
@@ -74,6 +77,12 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
+
+mod into_walls;
+mod round_side;
+
+pub use into_walls::plan_into_walls;
+use round_side::RoundSide;
 
 /// The blend a run-out carries on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +148,7 @@ pub enum RunOutSection {
         end: [f64; 2],
         /// The points the loop runs through after the arc's end, in order; the last joins the
         /// arc's start.
-        then: [[f64; 2]; 5],
+        then: [[f64; 2]; 6],
         /// How many of `then` the loop runs through.
         lines: usize,
     },
@@ -217,6 +226,10 @@ pub struct RunOut {
     /// something stands off that face ([`RunOut::flush_with_side`]). `None` for a whole circle
     /// ([`RunOut::about`]): the air past its narrow face is no straight prism.
     side: Option<SideClosing>,
+    /// For a concave round whose fill runs on between the walls its edge ends at
+    /// ([`plan_into_walls`]): how many faces the fill has, all told. The fill is then the air
+    /// within the prism, and one with any other face has met something the plan does not know.
+    pub fill_faces: Option<usize>,
 }
 
 /// The narrow face a round runs past.
@@ -2608,7 +2621,9 @@ fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
 ///   the step: the side is swallowed, and the floor runs on from the foot to the crease.
 ///
 /// Either way the round takes off only what lies within the wedge of the edge's two faces on
-/// the air side of the floor's plane (no cut into the floor). A plan is made only where every
+/// the air side of the floor's plane (no cut into the floor). The narrow face may be the outside of
+/// a cylinder about an axis along the edge too (`round_side`). Several rounds of flat faces roll
+/// past; those beside a cylinder each keep their far edge as asked. A plan is made only where every
 /// edge is straight between flat faces and convex ([`straight_wedge`]); exactly one of its faces
 /// is narrower than the round's band, and that face's far side is one straight concave edge
 /// parallel to the edge spanning it, between flat faces ([`straight_wedge`] again); the edge's
@@ -2645,8 +2660,17 @@ pub fn plan_past_narrow_side(
     let tolerance = (size * 1e-9).max(1e-9);
     let mut wedges = Vec::new();
     let mut plans: Vec<RunOut> = Vec::new();
+    let keeps_each = keep_edges;
+    let keep_edges = keep_edges && edges.len() == 1;
     for (&e, &r) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+            if kind == RunOutKind::Round {
+                if let Some((w, p)) = round_side::plan(k, b, e, r, keeps_each, size, tolerance)? {
+                    wedges.push(w);
+                    plans.push(p);
+                    continue;
+                }
+            }
             // a whole circular rim: its run-out turned about its axis
             return Ok(match edges {
                 [rim] if rims => crate::blend::rim_run_out::plan_past_narrow_side(
@@ -2765,6 +2789,8 @@ pub(crate) struct NarrowSide {
     pub(crate) floor_out: Vec3,
     /// The edge's other face.
     pub(crate) kept_face: FaceId,
+    /// The cylinder the narrow face lies on, where it is not flat.
+    pub(crate) round: Option<RoundSide>,
 }
 
 /// The face of `w` narrower than `reach` whose far side is one straight concave edge parallel
@@ -2798,6 +2824,7 @@ fn straight_narrow_side(
         width,
         floor_out,
         kept_face,
+        round: None,
     }))
 }
 
@@ -2882,7 +2909,11 @@ pub(crate) fn round_past_side(
     let f_in = dir(f_in3);
     let f_out = dir(f_out3);
     let g_out = dir(g_out3);
-    let foot = [f_in[0] * width, f_in[1] * width];
+    // (a cylinder's foot lies off the tangent plane at the edge, and it faces another way there)
+    let (foot, f_out_foot) = match &ns.round {
+        Some(side) => (dir(side.foot - w.start), dir(side.foot_out)),
+        None => ([f_in[0] * width, f_in[1] * width], f_out),
+    };
     let sub = |p: [f64; 2], q: [f64; 2]| [p[0] - q[0], p[1] - q[1]];
     let dot = |p: [f64; 2], q: [f64; 2]| p[0] * q[0] + p[1] * q[1];
     let len = |p: [f64; 2]| dot(p, p).sqrt();
@@ -2900,17 +2931,29 @@ pub(crate) fn round_past_side(
         let s = fa + under.sqrt();
         let t0 = [a_in[0] * s, a_in[1] * s];
         let c = [t0[0] - a_out[0] * r, t0[1] - a_out[1] * r];
+        if let Some(side) = &ns.round {
+            if !side.clears(dir(side.axis - w.start), foot, c, r, tolerance) {
+                return None;
+            }
+        }
         // the circle meets the narrow face's line at the foot and at `other` (the product of
         // the two distances along the line is |c|^2 - r^2): the ball leaves the face only at
         // the foot where the other is not between the edge and the foot
         let other = (dot(c, c) - r * r) / width;
-        if other > tolerance && other < width - tolerance {
+        if ns.round.is_none() && other > tolerance && other < width - tolerance {
             return None;
         }
         (c, t0, foot, s)
     } else {
         // the plain round, trimmed where its arc first crosses the floor's plane from the kept
         // face's contact point
+        let (centre, t) = match &ns.round {
+            Some(side) => {
+                let axis = dir(side.axis - w.start);
+                side.tangent_ball(axis, foot, [a_in, a_out], r, tolerance)?
+            }
+            None => (centre, t),
+        };
         let t0 = [a_in[0] * t, a_in[1] * t];
         let side = |p: [f64; 2]| dot(sub(p, foot), g_out);
         if side(t0) <= tolerance || side(t0).is_nan() {
@@ -2928,7 +2971,15 @@ pub(crate) fn round_past_side(
         // t0 it turns the same way towards the narrow face's (the other way when the kept face
         // is the second), and is trimmed at its first crossing of the floor's line on that way
         let first = (t0[0] - t).abs() <= tolerance * 1e3 && t0[1].abs() <= tolerance * 1e3;
-        let (start, toward) = if first {
+        let (start, toward) = if let Some(side) = &ns.round {
+            let start = angle(t0, centre);
+            let axis = dir(side.axis - w.start);
+            let far = len(sub(centre, axis));
+            let t1 = [0, 1].map(|i| axis[i] + (centre[i] - axis[i]) * (side.radius / far));
+            let turn = angle(t1, centre) - start;
+            let turn = turn - (turn / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+            (start, turn)
+        } else if first {
             (round_start, round_sweep)
         } else {
             (round_start + round_sweep, -round_sweep)
@@ -2976,7 +3027,7 @@ pub(crate) fn round_past_side(
         [p[0] / l, p[1] / l]
     };
     let air = {
-        let d = unit([f_out[0] + g_out[0], f_out[1] + g_out[1]]);
+        let d = unit([f_out_foot[0] + g_out[0], f_out_foot[1] + g_out[1]]);
         [foot[0] + d[0] * h, foot[1] + d[1] * h]
     };
     let behind_edge = {
@@ -2984,12 +3035,21 @@ pub(crate) fn round_past_side(
         [d[0] * h * 2.0, d[1] * h * 2.0]
     };
     let behind_t0 = [t0[0] + a_out[0] * h, t0[1] + a_out[1] * h];
+    // round the outside of a cylinder: past where its tangents at the edge and the foot meet, which
+    // hold it between them
+    let over_side = match &ns.round {
+        Some(_) => Some(round_side::over([f_out, f_out_foot], foot, g_out, h)?),
+        None => None,
+    };
     // counterclockwise in the frame: where the loop's points (the arc by its ends and middle)
     // turn clockwise, it is run backwards
     let closed = |after: &[[f64; 2]]| {
-        let mut then = [[0.0; 2]; 5];
+        let mut then = [[0.0; 2]; 6];
         let mut lines = 0;
-        for &p in (!keep_edges).then_some(&foot).into_iter().chain(after) {
+        let over = over_side.as_ref();
+        let (before, after) = after.split_at(usize::from(over.is_some()));
+        let from_foot = (!keep_edges).then_some(&foot).into_iter();
+        for &p in from_foot.chain(before).chain(over).chain(after) {
             if let Some(slot) = then.get_mut(lines) {
                 *slot = p;
                 lines += 1;
@@ -3021,7 +3081,8 @@ pub(crate) fn round_past_side(
     // along the narrow face's line to as high over the kept face as behind_t0 is: the two
     // faces of a convex edge are not one plane, so the line leaves the kept face
     let rise = -dot(f_in, a_out);
-    let side = (round.about.is_none() && rise > ONE_PRISM_ANGLE).then(|| SideClosing {
+    let flat = ns.round.is_none();
+    let side = (flat && round.about.is_none() && rise > ONE_PRISM_ANGLE).then(|| SideClosing {
         flush: closed(&[[-f_in[0] * h / rise, -f_in[1] * h / rise], behind_t0, t0]),
         into: f_in3,
         out: f_out3,
@@ -3200,7 +3261,7 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     pts.extend(then.iter().take(lines).copied());
     // pts: end, p1, ..., pn (= the arc's start); backwards: arc from end to start, then the
     // lines from the arc's start back through p(n-1), ..., p1, end
-    let mut back = [[0.0; 2]; 5];
+    let mut back = [[0.0; 2]; 6];
     let mut n = 0;
     for p in pts.iter().rev().skip(1) {
         if let Some(slot) = back.get_mut(n) {
@@ -3643,6 +3704,7 @@ pub fn plan_sized_chamfer_cut(
         on_end: tolerance,
         about: None,
         side: None,
+        fill_faces: None,
     };
     let sized = SizedChamferCut {
         run,
@@ -3895,6 +3957,39 @@ fn between_square_ends(
         return Ok(None);
     }
     Ok(Some((plans, missed)))
+}
+
+/// `p`, `w`'s round, stopped at each end of its edge where the edge runs into a wall: an end with
+/// another concave edge, all the faces there but the edge's own flat and square to it. What stands
+/// past that plane is the wall's. `false` where such an end's faces are not so ([`ends_square`]).
+///
+/// # Errors
+/// The kernel's errors from the topology walk and the convexity tests.
+fn bound_run_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    p: &mut RunOut,
+    contact: f64,
+) -> Result<bool> {
+    let mut walled = [false; 2];
+    for (wall, v) in walled.iter_mut().zip(w.vertices) {
+        for other in vertex::edges(b, v, None)? {
+            *wall = *wall || (other != w.edge && is_concave_edge(k, b, other)?);
+        }
+    }
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(p.tolerance);
+    if walled != [false; 2] && ends_square(k, b, w, contact, [p.tolerance, zone])?.is_none() {
+        return Ok(false);
+    }
+    let [from, to] = p.picks;
+    if walled[0] {
+        p.from = from;
+    }
+    if walled[1] {
+        p.to = to;
+    }
+    Ok(true)
 }
 
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance
@@ -4921,6 +5016,7 @@ pub(crate) fn one(
         on_end: tolerance,
         about: None,
         side: None,
+        fill_faces: None,
     })
 }
 
