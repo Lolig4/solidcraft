@@ -519,6 +519,30 @@ pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, near:
     (0..topology.edge_count()).all(|i| i == j || !near_too(i)).then_some(j)
 }
 
+/// The edge [`renumbered_feature_edge`] finds, on a body whose box has changed since the pick: only
+/// where the name gives the edge's other face exactly and no other edge of the body lies between that
+/// face and one the numbering feature made. No copy's edge can then have come to stand at the pick.
+/// The wall a split along a sketch curve leaves is numbered so, and an edit elsewhere on the body can
+/// change its number.
+pub(crate) fn only_renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, near: Vec3, dir: Vec3) -> Option<usize> {
+    use crate::persistent_name::{FaceName, FeatureId};
+    let found = renumbered_feature_edge(b, m, name, near, dir)?;
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [x, y] = parts.as_slice() else { return None };
+    let (maker, kept) = match (numbered_face_feature(x), numbered_face_feature(y)) {
+        (Some(maker), None) => (FeatureId(maker), *y),
+        (None, Some(maker)) => (FeatureId(maker), *x),
+        _ => return None,
+    };
+    let faces = naming::names(b);
+    let is_kept = |f: u32| crate::history_names::matches(&faces, f as usize, kept).is_some_and(exactly);
+    let is_made = |f: u32| faces.faces.get(f as usize).and_then(|own| FaceName::parse(own).ok()?.feature()) == Some(maker);
+    let topology = b.body.topology();
+    let between = (0..topology.edge_count())
+        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| (is_kept(p) && is_made(q)) || (is_kept(q) && is_made(p))));
+    between.eq([found]).then_some(found)
+}
+
 /// Find a saved edge in its body when it may be named with numbered pieces: a Sketch Project edge, or
 /// the edge of a fillet or chamfer (#16535). Older designs can name the edge between
 /// numbered pieces of faces that now evaluate whole (`F4:side:l6#2|F4:side:l7#2`, now
