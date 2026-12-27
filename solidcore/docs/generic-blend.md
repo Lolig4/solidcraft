@@ -1315,7 +1315,9 @@ A concave round can be wider than the wall its edge ends at, where that wall tur
 rolls on along the edge's line, and the fill is the air in its section up to those walls
 (`blend::run_out::plan_into_walls`). The walls are read off the outlines of the edge's two faces out
 to the contact lines, and the fill must have one face on each and no other (`RunOut::fill_faces`): a
-bore or a dent in a wall, a gap between two, or a wall too low keeps the refusal. Tests:
+bore or a dent in a wall, a gap between two, or a wall too low keeps the refusal. Where the contact line
+passes the last corner by a hair, the strip of air left on the next wall is thinner than the part's
+tolerance and counts as no face. Tests:
 `a_concave_round_wider_than_the_post_it_ends_at_runs_on_to_the_next_wall`,
 `a_concave_round_past_a_post_does_not_fill_what_the_walls_leave_open`.
 

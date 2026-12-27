@@ -15,6 +15,11 @@
 //! in the open. [`RunOut::fill_faces`] holds the build to exactly those: a hole or a dent in a
 //! wall, a boss in the corner, or a wall too low to close the round gives the fill another face,
 //! and the round stays refused.
+//!
+//! The contact line may pass the last corner by a hair. Between the floor and the round, which is
+//! tangent to it, the air there is thinner than the part's tolerance long before the hair is as
+//! short: such a strip is no face of the fill, the round just meets the floor over it
+//! ([`strip_is_face`]).
 
 use super::{
     clear_of_each_other, ends_square, holds_contact_line, one, vertex, RunOut, RunOutKind,
@@ -61,7 +66,7 @@ pub fn plan_into_walls(
         let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {
             return Ok(None);
         };
-        if !into_walls(k, b, &w, &mut p)? {
+        if !into_walls(k, b, &w, r, &mut p)? {
             return Ok(None);
         }
         wedges.push(w);
@@ -72,11 +77,12 @@ pub fn plan_into_walls(
 
 /// Whether `w`'s round `p` is one [`plan_into_walls`] takes; `p` then stops at the ends in the open
 /// and knows its fill's faces.
-fn into_walls(k: &Kernel, b: &mut Brep, w: &StraightWedge, p: &mut RunOut) -> Result<bool> {
+fn into_walls(k: &Kernel, b: &mut Brep, w: &StraightWedge, r: f64, p: &mut RunOut) -> Result<bool> {
     let tolerance = p.tolerance;
     let length = (w.end - w.start).length();
     // the round's own face and the two it rolls on
     let mut faces = 3;
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
     let mut turns = false;
     let mut open = false;
     for (i, v) in w.vertices.into_iter().enumerate() {
@@ -100,11 +106,13 @@ fn into_walls(k: &Kernel, b: &mut Brep, w: &StraightWedge, p: &mut RunOut) -> Re
                     return Ok(false);
                 };
                 turns = turns || met.len() > 1;
-                walls.extend(
-                    met.into_iter()
-                        .filter(|f| !walls.contains(f))
-                        .collect::<Vec<_>>(),
-                );
+                for (wall, depth) in met {
+                    match strip_is_face(r, p.reach - depth, zone) {
+                        Some(true) if !walls.contains(&wall) => walls.push(wall),
+                        Some(_) => {}
+                        None => return Ok(false),
+                    }
+                }
             }
             faces += walls.len();
         } else {
@@ -120,7 +128,6 @@ fn into_walls(k: &Kernel, b: &mut Brep, w: &StraightWedge, p: &mut RunOut) -> Re
     if !turns {
         return Ok(false);
     }
-    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
     if open && !open_ends_square(k, b, w, p, [tolerance, zone])? {
         return Ok(false);
     }
@@ -160,6 +167,20 @@ fn open_ends_square(
     Ok(ends_square(k, b, &ends, p.reach, within)?.is_some())
 }
 
+/// Whether the air between a floor and the ball of radius `r` on it is a face's height, `short` of
+/// where the ball touches the floor: `false` where it is within `zone`, the tolerance the part's
+/// faces are joined to, and `None` where it is over that by too little to tell.
+fn strip_is_face(r: f64, short: f64, zone: f64) -> Option<bool> {
+    let height = r - (r * r - short * short).max(0.0).sqrt();
+    if height <= zone {
+        Some(false)
+    } else if height > 10.0 * zone {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// The end of `e` other than `v`; `None` where `v` is no end of it, or both.
 fn far_end(b: &mut Brep, e: EdgeId, v: VertexId) -> Result<Option<VertexId>> {
     Ok(match (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) {
@@ -171,7 +192,7 @@ fn far_end(b: &mut Brep, e: EdgeId, v: VertexId) -> Result<Option<VertexId>> {
 
 /// The walls the outline of `face` (one of `w`'s, into it along `into`) runs along from `w`'s end
 /// `v` out to `reach` in from the edge, each across a concave edge of the face, never
-/// back towards the edge. `None` where the outline is not so, or comes to `reach` within the tolerance.
+/// back towards the edge, with how far in from the edge each is met first. `None` where the outline is not so, or comes to `reach` within the tolerance.
 #[allow(clippy::too_many_arguments)]
 fn walls_to_contact(
     k: &Kernel,
@@ -182,9 +203,9 @@ fn walls_to_contact(
     v: VertexId,
     reach: f64,
     tolerance: f64,
-) -> Result<Option<Vec<FaceId>>> {
+) -> Result<Option<Vec<(FaceId, f64)>>> {
     let outline = face_edges(b, face)?;
-    let mut walls: Vec<FaceId> = Vec::new();
+    let mut walls: Vec<(FaceId, f64)> = Vec::new();
     let (mut last, mut at, mut depth) = (w.edge, v, 0.0);
     // every edge of the outline once at most
     for _ in &outline {
@@ -215,8 +236,8 @@ fn walls_to_contact(
         else {
             return Ok(None);
         };
-        if !walls.contains(&wall) {
-            walls.push(wall);
+        if !walls.iter().any(|(met, _)| *met == wall) {
+            walls.push((wall, depth));
         }
         let in_from_edge = (vertex::point(b, far)? - w.start).dot(into);
         if in_from_edge >= reach + tolerance {
@@ -228,4 +249,18 @@ fn walls_to_contact(
         (last, at, depth) = (o, far, in_from_edge);
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_strip_as_thin_as_the_tolerance_is_no_face() {
+        // a hair of 0.004 short of the contact is 2e-6 high under a ball of 4
+        assert_eq!(strip_is_face(4.0, 0.004, 1e-5), Some(false));
+        assert_eq!(strip_is_face(4.0, 0.03, 1e-5), Some(true));
+        assert_eq!(strip_is_face(4.0, 4.0, 1e-5), Some(true));
+        assert_eq!(strip_is_face(4.0, 0.01, 1e-5), None);
+    }
 }
