@@ -3743,16 +3743,20 @@ pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str
 /// face it was picked on off the saved point `p`: the one of them `p` stands straight above or
 /// below (its nearest point to `p` lies along its normal there). A face moved along that normal (a
 /// height edited) still holds the point's foot, and a same-named face beside it does not (#31231).
+/// The very name comes before a name that only might be the same piece: both caps of an extrude
+/// clear of its sketch plane have one name with a number (`F4:top#1` and `F4:top#2`), and the point
+/// stands over both.
 /// `None` when a face still holds the point, or when no face or several stand under it.
 pub fn face_moved_along_normal(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
         return None;
     }
-    let mut under = None;
+    let mut under: Option<(Match, Vec<FaceHit>)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let names = naming::names(b);
         let tolerance = on_tolerance(b);
-        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
+        for face in 0..names.faces.len() {
+            let Some(level) = crate::history_names::matches(&names, face, name).filter(|level| exactly(*level)) else { continue };
             let nearest = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??;
             let (distance, point) = (nearest.distance, nearest.to);
             if distance <= tolerance {
@@ -3764,14 +3768,14 @@ pub fn face_moved_along_normal(st: &ModelState, name: &str, p: Vec3) -> Option<F
                 .flatten()
                 .is_some_and(|n| solidcraft_kernel::distance_to_line(point.into(), n.into(), p.into()) <= tolerance)
             {
-                if under.is_some() {
-                    return None;
-                }
-                under = Some(FaceHit { body: bi, face, point, verified: names.verified(face), on_point: false });
+                keep_best(&mut under, level, FaceHit { body: bi, face, point, verified: names.verified(face), on_point: false });
             }
         }
     }
-    under
+    match under?.1.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
 }
 
 /// For a hole's start face saved under a name that several bodies' faces carry exactly at the

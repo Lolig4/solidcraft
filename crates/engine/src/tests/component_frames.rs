@@ -962,6 +962,36 @@ fn extrude_from_a_face_two_bodies_name_follows_it_when_its_height_changes() {
     }
 }
 
+/// An extrude that starts on a face clear of its sketch plane gives both its caps one name with a
+/// number. An Extrude From one of them, on one of two such bodies, still follows that cap.
+#[test]
+fn extrude_from_a_numbered_cap_two_bodies_name_follows_it_when_its_height_changes() {
+    for (at, cap) in [(0.0, "lower"), (6.0, "upper")] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "10"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [40, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "h", "operation": "new", "body_name": "Base"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [-20, 0], "corner": [-10, 5]}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [20, 0], "corner": [30, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "6", "operation": "new", "from": [0, 0, 10]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [-20, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        let pin = json!({"distance": "9", "operation": "new", "body_name": "Pin", "from": [-20, 0, 10.0 + at]});
+        run(&mut s, "solid.extrude", pin);
+        let foot = |s: &Session| s.model.state().bodies.iter().find(|b| b.name == "Pin").map(|b| b.mesh().bounds().min.z).unwrap();
+        assert!((foot(&s) - 10.0 - at).abs() < 1e-6, "{cap}: {}", foot(&s));
+        for height in [14.0, 11.0] {
+            run(&mut s, "parameters.change", json!({"name": "h", "expression": height.to_string()}));
+            assert!((foot(&s) - height - at).abs() < 1e-6, "{cap} cap at h {height}: {}", foot(&s));
+        }
+    }
+}
+
 /// A plane name the design does not have is refused as such on a moved part too, not as a plane
 /// that the part's placement keeps from being used.
 #[test]
