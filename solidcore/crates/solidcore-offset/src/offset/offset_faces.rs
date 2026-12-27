@@ -133,6 +133,8 @@
 //! - **A move past a closing face** (not in the fork): planes moved past a plane face beside
 //!   them that closes to nothing on the way move to where it closes first, then on
 //!   ([`OffsetFacesExecutive::move_faces`]); at most the body's face count of passes.
+//!   So does a moved plane face that closes between its neighbours, where the move is refused
+//!   without it (`first_vanishing`).
 //! - No recursion.
 
 use crate::blend::band_islands::{holds_more, lost_island, watch_islands, WatchedIsland};
@@ -4500,6 +4502,162 @@ fn first_closing(
     Ok(first.filter(|x| stays.is_none_or(|s| x.abs() < s)))
 }
 
+/// The first distance, of the sign of `distance` and short of it by more than the tolerances,
+/// at which one of the faces `moved` itself closes to nothing between its neighbours
+/// ([`vanishes_at`]): a short wall beside a slanted one, both moved out, where the slanted wall
+/// reaches the short wall's far edge. `None` when none does on the way.
+///
+/// The faces' planes move at a constant speed, so a move by that distance and then by the rest
+/// is the whole move; what is left of the body after the first part no longer has the face.
+fn first_vanishing(b: &Brep, moved: &[FaceId], distance: f64, tol: f64) -> Result<Option<f64>> {
+    let mut first: Option<f64> = None;
+    for &f in moved {
+        let Some((at, tolerance)) = vanishes_at(b, f, moved, distance, tol)? else {
+            continue;
+        };
+        if at.abs() + tolerance < distance.abs() && first.is_none_or(|x| at.abs() < x.abs()) {
+            first = Some(at);
+        }
+    }
+    Ok(first)
+}
+
+/// The distance, of the sign of `distance`, at which the moved face `f` closes to nothing while
+/// all of `moved` move by it along their outward normals, and the tolerance it is known to. `f`
+/// is a plane bounded by lines, and each of its corners is where exactly three planes meet, `f`
+/// and the two across its edges there. Such a corner moves on a line at a constant velocity `u`,
+/// with `n . u` 1 for a moved plane and 0 for one that stays, so the length of each edge, whose
+/// direction does not change, is linear in the distance. The first edge to reach the length 0
+/// closes the face with it when all the corners then lie on one line. `None` for any other face,
+/// for one that loses an edge and stays open, and where two planes left meeting there are
+/// parallel: they would merge into one face.
+fn vanishes_at(
+    b: &Brep,
+    f: FaceId,
+    moved: &[FaceId],
+    distance: f64,
+    tol: f64,
+) -> Result<Option<(f64, f64)>> {
+    let mut corners: BTreeMap<VertexId, (crate::math::Vec3, crate::math::Vec3)> = BTreeMap::new();
+    let mut sides = Vec::new();
+    let mut tolerance = tol;
+    for e in face_edges(b, f)? {
+        if !edge::curve(b, e)?.is_some_and(|x| matches!(x.kind(), CurveKind::Line(_))) {
+            return Ok(None);
+        }
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        let across: Vec<FaceId> = edge::faces(b, e, None)?
+            .into_iter()
+            .filter(|&g| g != f)
+            .collect();
+        let [across] = across.as_slice() else {
+            return Ok(None);
+        };
+        let Some(across) = consumed::plane(b, *across)? else {
+            return Ok(None);
+        };
+        for v in [s, t] {
+            if corners.contains_key(&v) {
+                continue;
+            }
+            let Some(velocity) = corner_velocity(b, v, moved)? else {
+                return Ok(None);
+            };
+            tolerance = tolerance.max(vertex::tolerance(b, v)?);
+            let at = vertex::point(b, v)?;
+            corners.insert(v, (at, velocity));
+        }
+        sides.push((s, t, across));
+    }
+    let along = |v: &VertexId, d: f64| corners.get(v).map(|&(at, velocity)| at + velocity * d);
+    let mut first: Option<f64> = None;
+    for (s, t, _) in &sides {
+        let (Some((a, u)), Some((c, w))) = (corners.get(s), corners.get(t)) else {
+            return Ok(None);
+        };
+        let (length, speed) = (*c - *a, *w - *u);
+        let closing = speed.dot(length);
+        if closing * distance >= 0.0 {
+            continue;
+        }
+        let at = -length.dot(length) / closing;
+        if at.is_finite() && first.is_none_or(|x: f64| at.abs() < x.abs()) {
+            first = Some(at);
+        }
+    }
+    let Some(at) = first else {
+        return Ok(None);
+    };
+    let ends: Vec<_> = corners.keys().filter_map(|v| along(v, at)).collect();
+    let Some(&from) = ends.first() else {
+        return Ok(None);
+    };
+    let Some(reach) = ends
+        .iter()
+        .map(|&x| x - from)
+        .max_by(|x, y| x.dot(*x).total_cmp(&y.dot(*y)))
+    else {
+        return Ok(None);
+    };
+    // Closed to a single point, more than two planes are left meeting there.
+    let Ok(line) = reach.unitize() else {
+        return Ok(None);
+    };
+    if reach.dot(line) <= tolerance
+        || ends.iter().any(|&x| {
+            let off = (x - from) - line * line.dot(x - from);
+            off.dot(off) > tolerance * tolerance
+        })
+    {
+        return Ok(None);
+    }
+    let mut left: Vec<consumed::Plane> = Vec::new();
+    for (s, t, across) in sides {
+        let (Some(a), Some(c)) = (along(&s, at), along(&t, at)) else {
+            return Ok(None);
+        };
+        if (c - a).dot(c - a) <= tolerance * tolerance {
+            continue;
+        }
+        if left.iter().any(|p| {
+            let turn = p.normal.cross(across.normal);
+            turn.dot(turn) <= 1.0e-12
+        }) {
+            return Ok(None);
+        }
+        left.push(across);
+    }
+    Ok(Some((at, tolerance)))
+}
+
+/// How the corner `v` moves for each unit the faces `moved` move along their outward normals,
+/// the others staying: where the planes of its three faces meet. `None` where other than three
+/// faces meet there, one is no plane, or two of them are so nearly parallel that the corner is
+/// not certain.
+fn corner_velocity(b: &Brep, v: VertexId, moved: &[FaceId]) -> Result<Option<crate::math::Vec3>> {
+    let faces = vertex::faces(b, v)?;
+    let [f, g, h] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let mut planes = [(crate::math::Vec3::default(), 0.0); 3];
+    for (plane, &face) in planes.iter_mut().zip([f, g, h]) {
+        let Some(p) = consumed::plane(b, face)? else {
+            return Ok(None);
+        };
+        *plane = (p.normal, if moved.contains(&face) { 1.0 } else { 0.0 });
+    }
+    let [(l, a), (m, c), (n, d)] = planes;
+    let volume = l.dot(m.cross(n));
+    if !volume.is_finite() || volume.abs() < 1.0e-6 {
+        return Ok(None);
+    }
+    Ok(Some(
+        (m.cross(n) * a + n.cross(l) * c + l.cross(m) * d) * (1.0 / volume),
+    ))
+}
+
 /// The surface of a moved face as a family of levels, each the surface moved by a distance
 /// along the face's outward normal: a plane ([`consumed::Plane`]), or (#26099) a cylinder,
 /// its axis through `origin` along the unit `axis`, of radius `radius`, whose outward
@@ -4869,7 +5027,8 @@ impl OffsetFacesExecutive {
     /// the rest of the way on the body without it, one such event at a time, as a moving
     /// front of offset planes passes its events (the straight skeleton's wavefront). Moved
     /// in one step, the face beside would be carried past its own far edges and turned
-    /// inside out. The next event is found again before each pass. Every pass but the
+    /// inside out. A moved face that itself closes between its neighbours ([`first_vanishing`]) is
+    /// passed the same way, once the move without that stop refuses. The next event is found again before each pass. Every pass but the
     /// last removes the face that closes, so there are at most as many as the body has
     /// faces; the passes check for cancellation.
     ///
@@ -4886,11 +5045,61 @@ impl OffsetFacesExecutive {
         distance: f64,
         tol: f64,
     ) -> Result<()> {
+        if first_vanishing(b, &marked_moved(b)?, distance, tol)?.is_none() {
+            return self.move_in_passes(k, b, distance, tol, false);
+        }
+        let (refusal, reason) = (self.refusal, self.reason.clone());
+        let first = b.with_rollback(
+            |b| self.move_in_passes(k, b, distance, tol, false),
+            Result::is_ok,
+        );
+        let Err(refused) = first else {
+            return Ok(());
+        };
+        if refused.is_unported_or_cancelled() {
+            return Err(refused);
+        }
+        let first = (self.refusal, self.reason.clone());
+        (self.refusal, self.reason) = (refusal, reason);
+        let past = b.with_rollback(
+            |b| self.move_in_passes(k, b, distance, tol, true),
+            Result::is_ok,
+        );
+        match past {
+            Err(e) if !e.is_unported_or_cancelled() => {
+                (self.refusal, self.reason) = first;
+                Err(refused)
+            }
+            done => done,
+        }
+    }
+
+    /// [`Self::move_faces`], one pass for each face that closes on the way; with `vanishing`
+    /// also for a moved face that does ([`first_vanishing`]).
+    fn move_in_passes(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        distance: f64,
+        tol: f64,
+        vanishing: bool,
+    ) -> Result<()> {
         let passes = crate::topology::brep::p1::faces(b, None)?.len();
         let mut left = distance;
         for _ in 0..passes {
             k.check_cancelled(OP)?;
-            let Some(step) = first_closing(k, b, &marked_moved(b)?, left, tol)? else {
+            let moved = marked_moved(b)?;
+            let beside = first_closing(k, b, &moved, left, tol)?;
+            let own = if vanishing {
+                first_vanishing(b, &moved, left, tol)?
+            } else {
+                None
+            };
+            let Some(step) = [beside, own]
+                .into_iter()
+                .flatten()
+                .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+            else {
                 break;
             };
             self.move_by(k, b, step, tol)?;

@@ -8417,6 +8417,76 @@ fn a_pocket_floor_raised_past_two_chamfers_of_different_sizes_consumes_both() {
     );
 }
 
+/// A prism 5 high of the outline (0, 0), (0, -2), (-2, -4), (-2, -10), (20, -10), (20, 0),
+/// the short wall x = 0, the wall slanted by 45 degrees and the wall x = -2 moved out by
+/// `d`. The slanted wall comes to y - x = d sqrt 2 - 2 and gains on the short wall, which
+/// closes to nothing at d = 2 / (sqrt 2 - 1) = 4.83 on its far edge at y = 0. Past that the
+/// slanted wall meets y = 0 itself.
+fn short_wall_beside_a_slanted_one() -> Body {
+    use crate::sweep::Curve;
+    let p = [
+        [0.0, 0.0],
+        [0.0, -2.0],
+        [-2.0, -4.0],
+        [-2.0, -10.0],
+        [20.0, -10.0],
+        [20.0, 0.0],
+    ];
+    let profile: Vec<Curve> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        5.0,
+        0.0,
+        crate::sweep::DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+const THREE_WALLS: [[f64; 3]; 3] = [[0.0, -1.0, 2.5], [-1.0, -3.0, 2.5], [-2.0, -7.0, 2.5]];
+
+/// [`short_wall_beside_a_slanted_one`] moved out by 6: the short wall is gone. The outline is
+/// the rectangle from x = -8 to 20 and y = -10 to 0 less the corner the slanted wall cuts off,
+/// a right triangle of legs 10 - 6 sqrt 2.
+#[test]
+fn a_moved_wall_that_closes_beside_a_slanted_one_is_passed() {
+    all_fixes();
+    let leg = 10.0 - 6.0 * 2.0_f64.sqrt();
+    moved_to(
+        &short_wall_beside_a_slanted_one(),
+        &THREE_WALLS,
+        6.0,
+        5.0 * (28.0 * 10.0 - leg * leg / 2.0),
+        [7, 15, 10],
+    );
+}
+
+/// [`short_wall_beside_a_slanted_one`] moved out by 4, short of where the short wall closes: it
+/// stays, from y = 0 to y = 4 sqrt 2 - 6, and the slanted wall runs from there to x = -6.
+#[test]
+fn a_moved_wall_short_of_closing_beside_a_slanted_one_stays() {
+    all_fixes();
+    let low = 6.0 - 4.0 * 2.0_f64.sqrt();
+    // The rectangle to x = -4, and the strip beyond it to x = -6 under the slanted wall.
+    let area = 24.0 * 10.0 + 2.0 * (10.0 - low) - 2.0;
+    moved_to(
+        &short_wall_beside_a_slanted_one(),
+        &THREE_WALLS,
+        4.0,
+        5.0 * area,
+        [8, 18, 12],
+    );
+}
+
 /// A block 30 x 20 x 20 with its four top edges chamfered 5 and its top lowered 10: the
 /// chamfers lie between the top and z = 15, above the lowered top at z = 10, so the move
 /// cuts them away and the block is the plain one 30 x 20 x 10, V = 6000, with 6 faces,
