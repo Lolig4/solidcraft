@@ -163,6 +163,9 @@ fn a_concave_round_wider_than_the_post_it_ends_at_runs_on_to_the_next_wall() {
         (vec![0.5], 4.0),
         (vec![1.0, 2.5], 4.0),
         (vec![3.0], 3.2),
+        // past the post by a hair: the strip left on the next wall is thinner than any face
+        (vec![3.997], 4.0),
+        (vec![1.0, 3.997], 4.0),
         (vec![3.0], 5.5),
     ] {
         let label = format!("steps {steps:?} r {r}");
