@@ -29,6 +29,8 @@ mod blend_crossing;
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
 mod blend_overflow_first;
+#[path = "../blend_past_curved_and_turned_walls.rs"]
+mod blend_past_curved_and_turned_walls;
 #[path = "../blend_pinched_chamfer_rail.rs"]
 mod blend_pinched_chamfer_rail;
 #[path = "../blend_rolls_on.rs"]
