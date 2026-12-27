@@ -20821,6 +20821,9 @@ pub(crate) struct ResolvedBlendEdges {
     /// The edges (indices in the body) that took the place of picked ones that are gone, each with
     /// the saved name of the picked one.
     pub(crate) replaced: Vec<(usize, String)>,
+    /// The edges (indices in the body) that are parts of a picked one by the faces once merged
+    /// beside it, each with the saved name of the picked one.
+    pub(crate) parted: Vec<(usize, String)>,
     /// Those of `points` on further parts of a picked edge, beside the part its name finds.
     pub(crate) parts: Vec<Vec3>,
 }
@@ -20867,6 +20870,7 @@ pub(crate) fn blend_edges_on(
             lost,
             by_proximity,
             replaced: Vec::new(),
+            parted: Vec::new(),
             parts: Vec::new(),
         });
     }
@@ -20881,6 +20885,7 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut in_place: Vec<(usize, String)> = Vec::new();
+    let mut parted: Vec<(usize, String)> = Vec::new();
     let mut further: Vec<Vec3> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
     for &i in idx {
@@ -20971,6 +20976,7 @@ pub(crate) fn blend_edges_on(
                     let taken = taken_edges(mb, f, edges, idx, &replaced, &mut found_by_name);
                     for hit in parts.edges.into_iter().filter(|hit| !taken.contains(&hit.edge)) {
                         replaced.push(hit.edge);
+                        parted.push((hit.edge, stored.clone()));
                         if single {
                             in_place.push((hit.edge, stored.clone()));
                         }
@@ -21025,6 +21031,7 @@ pub(crate) fn blend_edges_on(
                 notes.push(format!("the saved edge `{stored}` came apart into {} pieces, as a face beside it did", parts.edges.len() + 1));
                 for part in parts.edges {
                     replaced.push(part.edge);
+                    parted.push((part.edge, stored.clone()));
                     further.push(part.point);
                     out.push((i, part.point));
                 }
@@ -21053,6 +21060,7 @@ pub(crate) fn blend_edges_on(
         lost,
         by_proximity,
         replaced: in_place,
+        parted,
         parts: further,
     })
 }
@@ -42191,6 +42199,8 @@ fn eval_feature_kind(
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
             // The edges blended in place of picked ones that are gone, by body.
             let mut replaced: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+            // The parts of picked edges that came apart, by body.
+            let mut parted: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
             // The points on further parts of a picked edge that came apart.
             let mut further: Vec<Vec3> = Vec::new();
             // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
@@ -42241,6 +42251,9 @@ fn eval_feature_kind(
                 further.extend(res.parts);
                 if !res.replaced.is_empty() {
                     replaced.insert(*ti, res.replaced);
+                }
+                if !res.parted.is_empty() {
+                    parted.insert(*ti, res.parted);
                 }
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
@@ -42447,10 +42460,11 @@ fn eval_feature_kind(
             for (ti, mut nb) in blended {
                 if let Some(slot) = st.bodies.get_mut(ti) {
                     // The edges are indices of that body, not of a step on the way to the blend.
-                    if let (Some(edges), Some(lineage)) = (replaced.remove(&ti), nb.lineage.as_mut())
+                    if let Some(lineage) = nb.lineage.as_mut()
                         && matches!(lineage.operands[..], [ref op] if matches!(op.as_ref(), crate::lineage::Operand::Body(_)))
                     {
-                        lineage.replaced = edges;
+                        lineage.replaced = replaced.remove(&ti).unwrap_or_default();
+                        lineage.parts = parted.remove(&ti).unwrap_or_default();
                     }
                     let (name, feat) = (slot.name.clone(), slot.feature);
                     *slot = ModelBody::traced_new(name, nb, feat);

@@ -201,6 +201,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
     let named = rounds_of_replaced_edges(named, lineage, fid);
+    let named = balls_of_parted_edges(named, lineage, &operands, fid);
     let named = pushed_faces(named, o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
@@ -329,6 +330,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
     let named = rounds_of_replaced_edges(named, lineage, fid);
+    let named = balls_of_parted_edges(named, lineage, &operands, fid);
     let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
@@ -1092,6 +1094,42 @@ fn rounds_of_replaced_edges(mut named: Vec<Named>, lineage: &Lineage, fid: u64) 
     named
 }
 
+/// `named` with each ball where rounds of parts of picked edges meet ([`Lineage::parts`]) answering
+/// to the ball of the picked edges too: a reference to the ball saved while those were whole names
+/// their rounds. Only a ball whose rounds are each of an edge of their own is known so.
+fn balls_of_parted_edges(mut named: Vec<Named>, lineage: &Lineage, operands: &[OperandNames], fid: u64) -> Vec<Named> {
+    if lineage.parts.is_empty() {
+        return named;
+    }
+    for (face, ball) in lineage.history.faces.iter().zip(&mut named) {
+        if face.origins.len() < 2 {
+            continue;
+        }
+        let mut of_part = false;
+        let rounds: Option<BTreeSet<String>> = face
+            .origins
+            .iter()
+            .map(|origin| {
+                let FaceOrigin::Edge { operand: 0, edge } = *origin else { return None };
+                let edge = match lineage.parts.iter().find(|(part, _)| *part == edge) {
+                    Some((_, stored)) => {
+                        of_part = true;
+                        stored.clone()
+                    }
+                    None => operands.first()?.edge(edge)?.0.to_string(),
+                };
+                Some(format!("F{fid}:blend({edge})"))
+            })
+            .collect();
+        let Some(rounds) = rounds.filter(|rounds| of_part && rounds.len() == face.origins.len()) else { continue };
+        let rounds: Vec<String> = rounds.into_iter().collect();
+        if let [first, others @ ..] = rounds.as_slice() {
+            ball.synonyms.push(format!("{first}#[{}]", others.join(",")));
+        }
+    }
+    named
+}
+
 /// A face's name from what it came from; `None` when an origin cannot be named exactly.
 fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<Named> {
     let mut origins: Vec<FaceOrigin> = face.origins.clone();
@@ -1710,7 +1748,7 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     if at != here {
         return None;
     }
-    if info.is_some_and(|i| same_corner(i, current, name)) {
+    if info.is_some_and(|i| same_corner(i, current, name, at)) {
         return Some(Match::Exact);
     }
     // The named face (or piece) was split further: this is one of its pieces.
@@ -1790,14 +1828,23 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
 /// kernel's order, and the others tell it apart from that round (`F3:blend(A)#[F3:blend(B),
 /// F3:blend(C)]`). An edit can change that order, and the patch is named after another of its
 /// rounds then. A round comes from its own edge only, so it is never taken for the patch.
-fn same_corner(info: &FaceInfo, current: &str, name: &str) -> bool {
+/// A patch between parts of the picked edges has their corner as a synonym (see
+/// [`balls_of_parted_edges`]), which is read the same way, in the same pattern copy (`at`).
+fn same_corner(info: &FaceInfo, current: &str, name: &str, at: &str) -> bool {
     let Some((stem, around)) = crate::piece_names::piece_parts(name) else { return false };
     let maker = |n: &str| crate::naming::blend_sides(n).and_then(|_| crate::persistent_name::made_by(n));
     let Some(feature) = maker(stem) else { return false };
     let own = crate::naming::strip_piece(current);
-    !around.is_empty()
-        && name.ends_with(']')
-        && std::iter::once(stem).chain(around).all(|n| maker(n) == Some(feature) && (n == own || info.aliases.iter().any(|a| a == n)))
+    let wanted: Vec<&str> = std::iter::once(stem).chain(around.iter().copied()).collect();
+    if around.is_empty() || !name.ends_with(']') || wanted.iter().any(|n| maker(n) != Some(feature)) {
+        return false;
+    }
+    wanted.iter().all(|n| *n == own || info.aliases.iter().any(|a| a == n))
+        || info.synonyms.iter().any(|synonym| {
+            let (synonym, here) = instance_suffix(synonym);
+            here == at
+                && crate::piece_names::piece_parts(synonym).is_some_and(|(first, others)| wanted.iter().all(|n| *n == first || others.contains(n)))
+        })
 }
 
 /// Whether face `index` was made by merging the face stored as `name` into another: it holds that

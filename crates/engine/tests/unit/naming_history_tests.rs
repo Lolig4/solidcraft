@@ -4069,3 +4069,58 @@ fn a_round_goes_on_along_an_edge_parted_with_the_merged_face_beside_it() {
     assert!(note.as_ref().is_some_and(|w| w.contains("only a part")), "{note:?}");
     assert!(has_volume(&s, "Body1", whole(12.0) - 40.0 * edge), "{}", volume_of(&s, "Body1"));
 }
+
+/// Two blocks joined flush, three rounds at a corner of one of them, a hole drilled later, and the
+/// ball between the rounds deleted. Making that block taller parts the top, and the ball then
+/// lies between the rounds of the taller block's top. Those are parts of the picked edges by the
+/// faces the round saved, so the ball is the picked one still, and no other face is.
+#[test]
+fn a_corner_ball_is_found_between_the_rounds_of_parted_edges() {
+    let build = |step: f64, edges: serde_json::Value, delete: bool| {
+        let mut s = crate::session();
+        s.set_validation(solidcraft_kernel::Validation::EachStep);
+        run(&mut s, "parameters.add", json!({"name": "step", "expression": format!("{step} mm")}));
+        for (sketch, name, x, height) in [("S", "Block", [20, 60], json!(10)), ("T", "Beside", [0, 20], json!("step"))] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let operation = if name == "Block" { "new_body" } else { "join" };
+            run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": height, "operation": operation, "name": name}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "tangent_chain": false, "name": "Rounds"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [45, 15, -1], "axis": [0, 0, 1], "radius": 3, "height": 40, "operation": "cut", "targets": ["Body1"], "name": "Hole"}),
+        );
+        if delete {
+            let off = 1.0 - 1.0 / 3f64.sqrt();
+            run(&mut s, "face.delete", json!({"faces": [[off, off, step - off]], "name": "Ball"}));
+        }
+        s
+    };
+    let mut s = build(10.0, json!([[45, 0, 10], [0, 0, 5], [0, 15, 10]]), true);
+    let faces = |s: &Session| s.model.state().body("Body1").map_or(0, |b| b.body.face_count());
+    let (block, beside) = (id(&s, "Block"), id(&s, "Beside"));
+    let ball = s.doc.features.last().unwrap().face_names[0].clone();
+    assert!(ball.contains(&format!("F{block}:top")) && !ball.contains(&format!("F{beside}:top")), "{ball}");
+    let before = (volume_of(&s, "Body1"), faces(&s));
+    for step in [12.0, 11.5] {
+        change(&mut s, "step", &format!("{step} mm"));
+        assert_eq!((error(&s, "Rounds"), error(&s, "Ball")), (None, None), "step {step}");
+        let built = build(step, json!([[45, 0, 10], [10, 0, step], [0, 0, 5], [0, 15, step]]), true);
+        assert_eq!(faces(&s), faces(&built), "step {step}");
+        assert!(
+            has_volume(&s, "Body1", volume_of(&built, "Body1")),
+            "step {step}: {} instead of {}",
+            volume_of(&s, "Body1"),
+            volume_of(&built, "Body1")
+        );
+    }
+    change(&mut s, "step", "10 mm");
+    assert_eq!(error(&s, "Ball"), None);
+    assert!(faces(&s) == before.1 && has_volume(&s, "Body1", before.0));
+    // A block made lower than the other leaves the corner between the lower block's rounds.
+    change(&mut s, "step", "8 mm");
+    assert_eq!((error(&s, "Rounds"), error(&s, "Ball")), (None, None));
+}
