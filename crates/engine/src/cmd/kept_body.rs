@@ -869,7 +869,10 @@ fn named_faces_of(doc: &Document, base: u64, projected_edges: bool) -> Result<Op
     if !projected_edges {
         for feature in &mut rest.features {
             if let FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
-                sketch.links.iter_mut().for_each(|link| link.curve_edges.clear());
+                sketch.links.iter_mut().for_each(|link| {
+                    link.curve_edges.clear();
+                    link.curve_sides.clear();
+                });
             }
         }
     }
