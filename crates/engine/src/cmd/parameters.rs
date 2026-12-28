@@ -622,6 +622,10 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
     let vals = s.doc.evaluation_values();
     for (id, points) in targets {
         let Ok(stored) = sketch_store::read(&s.doc, id) else { continue };
+        // A line that a dimension is measured from stays, whatever keeping it changes (#40734).
+        let from_line = stored.constraints.iter().any(|c| {
+            c.param.as_deref() == Some(name) && matches!(c.kind, ConstraintKind::Angle { .. } | ConstraintKind::PointLineDistance { .. })
+        });
         let mut trial = stored.clone();
         if s.doc.apply_dimension_values(&vals, &mut trial).is_err() {
             continue;
@@ -633,8 +637,9 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
             let mut free = trial.clone();
             solve_after_edit_holding(&mut trial, &hold, &reference, &old).keeps_orientation()
                 // Only where that is as little a change of the drawing as evaluation's solve makes.
-                && !(solve_after_edit(&mut free, &old, Some(&reference)).keeps_orientation()
-                    && drawing_change(&stored, &free) < drawing_change(&stored, &trial) * (1.0 - SAME_CHANGE))
+                && (from_line
+                    || !(solve_after_edit(&mut free, &old, Some(&reference)).keeps_orientation()
+                        && drawing_change(&stored, &free) < drawing_change(&stored, &trial) * (1.0 - SAME_CHANGE)))
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
