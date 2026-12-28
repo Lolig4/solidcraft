@@ -728,6 +728,10 @@ fn loop_with_curves_inside<'a>(
 ) -> Option<&'a solidcraft_sketch::Profile> {
     let [found] = loops else { return None };
     let around: BTreeSet<&str> = found.outer_curves.iter().map(String::as_str).collect();
+    // A loop the search closed with another line is not one the stored curves bound.
+    if !around.is_subset(stored) || around.len() == stored.len() {
+        return None;
+    }
     let inside = |id: &&str| {
         let line = sketch.curves.iter().find(|curve| curve.id == *id).and_then(|curve| match curve.kind {
             solidcraft_sketch::CurveKind::Line { a, b } => Some((sketch.point(a)?, sketch.point(b)?)),
