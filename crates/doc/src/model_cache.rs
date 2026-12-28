@@ -595,15 +595,11 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A face's former names follow (only then, so other records read as before), then whether
-        // a name that is not exact is of an exactly known face (only where it is).
+        // A face's former names follow (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()
             .map(|i| match (&i.former, &i.edge_former) {
-                (former, edge_former) if i.rooted && !i.verified => {
-                    json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former, true])
-                }
                 (former, Some(edge_former)) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former]),
                 (Some(former), None) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
                 (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
@@ -616,6 +612,12 @@ impl Writer {
             names.info.iter().enumerate().filter(|(_, i)| !i.parted.is_empty()).map(|(face, i)| (face, &i.parted)).collect();
         if !parted.is_empty() {
             record["parted"] = json!(parted);
+        }
+        // The faces whose name is not exact but of an exactly known face. Beside the face records:
+        // earlier versions refuse one of more than five items.
+        let rooted: Vec<usize> = names.info.iter().enumerate().filter(|(_, i)| i.rooted && !i.verified).map(|(face, _)| face).collect();
+        if !rooted.is_empty() {
+            record["rooted"] = json!(rooted);
         }
         self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
@@ -1317,6 +1319,12 @@ impl SavedModel {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
+            if let Some(rooted) = n.get("rooted") {
+                let rooted: Vec<usize> = decode(rooted).map_err(|_| bad("saved model: names"))?;
+                for face in rooted {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.rooted = true;
                 }
             }
             names.push(Arc::new(Names::new(faces, info)));
