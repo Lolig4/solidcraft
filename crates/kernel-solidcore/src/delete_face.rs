@@ -4619,6 +4619,34 @@ mod tests {
         assert_eq!(healed.classify_point(Vec3::new(1.2, 18.0, 2.5)).unwrap(), crate::PointClass::Inside);
     }
 
+    /// A plate with a column flush at one side, the plate's top edge and the column's upright and
+    /// top edges rounded alike: the column's top corner and its two rounds are deleted. The upright
+    /// round keeps the edge it shares with the plate's round at the foot, whose curve on its face
+    /// stays smooth where the face's surface is written on two spans.
+    #[test]
+    fn deleting_the_rounds_of_a_column_top_leaves_its_foot_smooth() {
+        for (x, y) in [
+            (10.0, 0.0),
+            (10.000000708464558, 1.061880681064921e-6),
+            (9.999999925765716, -6.082252017124072e-7),
+            (10.000000105026063, 1.7745885102744187e-7),
+            (9.999998831474056, -6.798484788867644e-7),
+        ] {
+            let plate = box_solid(Vec3::new(0.0, y, 0.0), Vec3::new(40.0, y + 20.0, 4.0)).unwrap();
+            let column = box_solid(Vec3::new(x, y, 4.0), Vec3::new(x + 20.0, y + 10.0, 16.0)).unwrap();
+            let body = boolean(&plate, &column, BoolOp::Union).unwrap().unwrap();
+            let picks = [Vec3::new(5.0, y, 4.0), Vec3::new(x, y, 10.0), Vec3::new(x, y + 5.0, 16.0), Vec3::new(x + 9.0, y, 16.0)];
+            let mut body = fillet(&body, &picks, 1.0).unwrap();
+            let (s, a) = (1.0 - 1.0 / 3f64.sqrt(), 1.0 - 0.5f64.sqrt());
+            for p in [Vec3::new(x + s, y + s, 16.0 - s), Vec3::new(x + 9.0, y + a, 16.0 - a), Vec3::new(x + a, y + 5.0, 16.0 - a)] {
+                let (_, face) = body.nearest_face(p).unwrap();
+                body = crate::boolean_record::healed(&delete_faces(&body, &[face]).unwrap()).unwrap();
+            }
+            let checked = crate::failing_check(&body).unwrap();
+            assert!(checked.passed(), "{x} {y}: {checked:?}");
+        }
+    }
+
     /// The pocket's corner at (1, 1) made sharp stays inside the plate: the neighbouring walls
     /// extend to it as before, and the plate gains nothing but loses the wedge, 2² - π 2²/4 over
     /// 1 deep.

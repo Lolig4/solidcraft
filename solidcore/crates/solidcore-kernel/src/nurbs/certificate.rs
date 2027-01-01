@@ -830,13 +830,15 @@ fn bound_reaching_pieces(
             // only spend pieces, so the piece's bound stands (the caller adds a station there).
             // a pcurve's new node is moved onto a rail knot within rounding of it (a piece
             // there would be of rounding's length); the halves still share it
-            let t_mid = if merge_close {
-                snapped(t_mid, &rail_knots)
+            let (t_mid, found) = if merge_close {
+                let t = snapped(t_mid, &rail_knots);
+                match middle_node(k, surf, rail_at, seg, &lines, &rail_knots)? {
+                    Some((node, d)) => (node.t, Some((node.uv, d))),
+                    None => (t, None),
+                }
             } else {
-                t_mid
+                (t_mid, node_on(k, surf, rail_at(t_mid)?).ok())
             };
-            let q = rail_at(t_mid)?;
-            let found = node_on(k, surf, q).ok();
             if found.is_some_and(|(_, d)| d > tol) {
                 worst = worst.max(bound);
                 pieces.push((seg, bound));
@@ -894,6 +896,86 @@ fn onto_lines(uv: Point2, lines: &[Vec<f64>; 2]) -> Point2 {
     Point2::new(snapped(uv.x, &lines[0]), snapped(uv.y, &lines[1]))
 }
 
+/// How near a knot line, as a share of its piece, [`middle_node`] takes the rail's crossing of
+/// the line for the middle.
+const BESIDE_LINE: f64 = 1e-3;
+
+/// Where a pcurve's piece `seg` is halved: the rail's middle found on the surface, and its
+/// distance from it. A middle right beside a knot line would leave a piece the cut there makes
+/// next to no length of, whose control points are one point to a checker: the rail's crossing
+/// of that line is taken in its place. `None` where the projection fails.
+///
+/// # Errors
+///
+/// Those of `rail_at`.
+fn middle_node(
+    k: &Kernel,
+    surf: &Surface,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    seg: Segment,
+    lines: &[Vec<f64>; 2],
+    rail_knots: &[f64],
+) -> Result<Option<(Node, f64)>> {
+    let t = snapped(0.5 * (seg.t0 + seg.t1), rail_knots);
+    let Ok((uv, d)) = node_on(k, surf, rail_at(t)?) else {
+        return Ok(None);
+    };
+    let uv = onto_lines(uv, lines);
+    let [us, vs] = lines;
+    let along: [(&Vec<f64>, fn(Point2) -> f64); 2] = [(us, |p| p.x), (vs, |p| p.y)];
+    for (axis, (knots, of)) in along.into_iter().enumerate() {
+        let extent = of(seg.uv1) - of(seg.uv0);
+        let beside = |x: f64| {
+            x != of(uv)
+                && x != of(seg.uv0)
+                && x != of(seg.uv1)
+                && (x - of(uv)).abs() <= BESIDE_LINE * extent.abs()
+        };
+        let Some(line) = knots.iter().copied().find(|x| beside(*x)) else {
+            continue;
+        };
+        // the crossing by the secant, from the piece's own rate
+        let mut rate = extent / (seg.t1 - seg.t0);
+        let (mut at, mut x) = (t, of(uv));
+        for _ in 0..CROSSING_STEPS {
+            let next = at + (line - x) / rate;
+            if !(seg.t0 < next && next < seg.t1)
+                || (next - t).abs() > 0.25 * (seg.t1 - seg.t0)
+                || next == at
+            {
+                break;
+            }
+            let Ok((foot, d)) = node_on(k, surf, rail_at(next)?) else {
+                break;
+            };
+            if snapped(of(foot), knots) == line {
+                let uv = if axis == 0 {
+                    Point2::new(line, foot.y)
+                } else {
+                    Point2::new(foot.x, line)
+                };
+                let uv = onto_lines(uv, lines);
+                let hit = snapped(next, rail_knots);
+                let hit = if seg.t0 < hit && hit < seg.t1 {
+                    hit
+                } else {
+                    next
+                };
+                return Ok(Some((Node { t: hit, uv }, d)));
+            }
+            let measured = (of(foot) - x) / (next - at);
+            if measured != 0.0 && measured.is_finite() {
+                rate = measured;
+            }
+            (at, x) = (next, of(foot));
+        }
+    }
+    Ok(Some((Node { t, uv }, d)))
+}
+
+/// The secant's steps to a crossing at most ([`middle_node`]).
+const CROSSING_STEPS: usize = 8;
+
 /// The two halves of `seg` at the rail's middle found on the surface, where the line's middle
 /// is farther than `tol` from the rail's and the rail's middle has a foot on the surface within
 /// `tol` (the distances only steer); `None` otherwise.
@@ -915,13 +997,13 @@ fn halved_onto_rail(
     if near {
         return Ok(None);
     }
-    let Ok((uv, d)) = node_on(k, surf, q) else {
+    let Some((node, d)) = middle_node(k, surf, rail_at, seg, lines, rail_knots)? else {
         return Ok(None);
     };
     if d > tol {
         return Ok(None);
     }
-    let uv = onto_lines(uv, lines);
+    let (t_mid, uv) = (node.t, node.uv);
     let depth = seg.depth + 1;
     Ok(Some([
         Segment {
@@ -1049,14 +1131,16 @@ fn smoothed(
         for (ends, sharp) in finer.windows(2).zip(turns.windows(2)) {
             let &[a, b] = ends else { continue };
             let halves = if sharp.contains(&true) && b.t - a.t > shortest {
-                let t = snapped(0.5 * (a.t + b.t), &rail_knots);
+                let seg = Segment {
+                    uv0: a.uv,
+                    t0: a.t,
+                    uv1: b.uv,
+                    t1: b.t,
+                    depth: 0,
+                };
                 // (not trusted: the halves are proved whatever it is)
-                match node_on(k, surf, rail_at(t)?) {
-                    Ok((uv, _)) if a.t < t && t < b.t => {
-                        let mid = Node {
-                            t,
-                            uv: onto_lines(uv, &lines),
-                        };
+                match middle_node(k, surf, rail_at, seg, &lines, &rail_knots)? {
+                    Some((mid, _)) if a.t < mid.t && mid.t < b.t => {
                         let half =
                             |a, b| polyline_between(k, surf, patches, rail_at, rail, p, a, b, tol);
                         half(a, mid)?.zip(half(mid, b)?)

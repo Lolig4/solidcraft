@@ -231,6 +231,36 @@ mod tests {
         }
     }
 
+    /// The quarter in two arcs that join a hair beside the section's middle, where it is halved
+    /// first: a piece from there to the joint had next to no length.
+    #[test]
+    fn a_pcurve_has_no_piece_of_no_length_beside_the_surfaces_joint() {
+        for off in [
+            0.0, 1e-9, -1e-9, 1e-8, 1e-7, -1e-7, 1e-6, -1e-6, 1e-5, -1e-4,
+        ] {
+            let quarter = std::f64::consts::FRAC_PI_2;
+            let joint = 0.5 * quarter + off;
+            let row = |angle: f64, w: f64| {
+                let (x, y) = (5.0 * angle.cos(), 5.0 * angle.sin());
+                vec![[x, y, 0.0, w], [x, y, 10.0 * w, w]]
+            };
+            let halves = Record::RationalSpline {
+                u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                homogeneous: vec![
+                    row(0.0, 1.0),
+                    row(0.5 * joint, (0.5 * joint).cos()),
+                    row(joint, 1.0),
+                    row(0.5 * (joint + quarter), (0.5 * (quarter - joint)).cos()),
+                    row(quarter, 1.0),
+                ],
+            };
+            for tol in [1e-3, 1e-4, 8e-5] {
+                smooth_pcurve_of_the_section(&halves, [[0.0, 2.0], [0.0, 1.0]], tol);
+            }
+        }
+    }
+
     #[test]
     fn a_ruling_line_gets_a_proved_pcurve_along_it() {
         // the cylinder's line at u = 0 (x = 5, y = 0), its parameter the record's z / 10
