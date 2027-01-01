@@ -104,6 +104,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_curve::p3::turn_on_surface;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
@@ -995,10 +996,114 @@ pub fn proved_polyline(
     for (ua, ub) in pairs {
         let (a, b) = (Node { t: a.t, uv: ua }, Node { t: b.t, uv: ub });
         if let Some(nodes) = polyline_between(k, surf, patches, rail_at, rail, p, a, b, tol)? {
-            return Ok(Some(nodes));
+            return smoothed(k, surf, patches, rail_at, rail, p, nodes, tol).map(Some);
         }
     }
     Ok(None)
+}
+
+/// The turn [`smoothed`] leaves at a node at most: the cosine of three quarters of a degree,
+/// under the degree past which a checker reads a trim's joint as a kink
+/// (`SmBSplineCurve` Test #7).
+const SMOOTH_TURN: f64 = 0.999_914_327_574_007;
+
+/// How often [`smoothed`] halves the pieces beside a node that turns too far.
+const MAX_SMOOTHINGS: usize = 6;
+
+/// The shortest piece [`smoothed`] halves, as a share of the polyline's interval.
+const SHORTEST_HALVED: f64 = 1e-4;
+
+/// The nodes of a proved polyline with the pieces beside every node where it turns by more than
+/// [`SMOOTH_TURN`] halved, each half proved within `tol` again. A tolerance wide for the rail's
+/// curvature is met by pieces so long that the polyline of a smooth rail turns at its nodes by
+/// more than a checker allows; whether one does hung on where the halving happened to stop. A
+/// piece whose halves are not proved stays whole, and a rail's own corner keeps its turn.
+///
+/// # Errors
+///
+/// Those of [`span_bound`].
+#[allow(clippy::too_many_arguments)]
+fn smoothed(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    rail: &RailSpans,
+    p: Point3,
+    nodes: Vec<Node>,
+    tol: f64,
+) -> Result<Vec<Node>> {
+    let lines = knot_lines(&patches.rectangles()?);
+    let rail_knots = rail.knots();
+    let shortest = match (nodes.first(), nodes.last()) {
+        (Some(a), Some(b)) => SHORTEST_HALVED * (b.t - a.t),
+        _ => return Ok(nodes),
+    };
+    let (mut turns, before) = sharp_turns(k, surf, &nodes)?;
+    let mut finer = nodes.clone();
+    for _ in 0..MAX_SMOOTHINGS {
+        if !turns.contains(&true) {
+            break;
+        }
+        let mut next: Vec<Node> = finer.first().copied().into_iter().collect();
+        for (ends, sharp) in finer.windows(2).zip(turns.windows(2)) {
+            let &[a, b] = ends else { continue };
+            let halves = if sharp.contains(&true) && b.t - a.t > shortest {
+                let t = snapped(0.5 * (a.t + b.t), &rail_knots);
+                // (not trusted: the halves are proved whatever it is)
+                match node_on(k, surf, rail_at(t)?) {
+                    Ok((uv, _)) if a.t < t && t < b.t => {
+                        let mid = Node {
+                            t,
+                            uv: onto_lines(uv, &lines),
+                        };
+                        let half =
+                            |a, b| polyline_between(k, surf, patches, rail_at, rail, p, a, b, tol);
+                        half(a, mid)?.zip(half(mid, b)?)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match halves {
+                Some((first, second)) => {
+                    next.extend(first.into_iter().skip(1).chain(second.into_iter().skip(1)));
+                }
+                None => next.push(b),
+            }
+        }
+        if next.len() == finer.len() {
+            break;
+        }
+        finer = next;
+        turns = sharp_turns(k, surf, &finer)?.0;
+    }
+    let (_, after) = sharp_turns(k, surf, &finer)?;
+    Ok(if after >= before { finer } else { nodes })
+}
+
+/// Per node whether the polyline's image on `surf` turns there by more than [`SMOOTH_TURN`]
+/// (falling back to the turn in the surface's parameters where the image tangent cannot be
+/// evaluated); and the smallest cosine among those turns, 1 without one.
+fn sharp_turns(k: &Kernel, surf: &Surface, nodes: &[Node]) -> Result<(Vec<bool>, f64)> {
+    let mut sharp = vec![false];
+    let mut least = 1.0_f64;
+    for three in nodes.windows(3) {
+        let &[a, m, b] = three else { continue };
+        let (arriving, leaving) = (m.uv - a.uv, b.uv - m.uv);
+        let turn = match turn_on_surface(k, surf, m.uv, [arriving, leaving])? {
+            Some(image) => image,
+            None => arriving.dot(leaving) / (arriving.length() * leaving.length()),
+        };
+        let is_sharp = turn < SMOOTH_TURN;
+        if is_sharp {
+            least = least.min(turn);
+        }
+        sharp.push(is_sharp);
+    }
+    sharp.push(false);
+    Ok((sharp, least))
 }
 
 /// `uv` and, where it lies on a seam of `seams` (an end of the domain in a direction where the

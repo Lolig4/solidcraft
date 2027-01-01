@@ -182,6 +182,55 @@ mod tests {
         assert!(knots.windows(2).all(|w| w[0] <= w[1]));
     }
 
+    /// The pcurve of `section(5.0)` on `surface` over `domain` at `tol`, checked: its joints turn
+    /// by less than the degree a checker reads as a kink, no piece is as short as what it reads
+    /// as one point, and every point is within `tol` of the section's.
+    fn smooth_pcurve_of_the_section(surface: &Record, domain: [[f64; 2]; 2], tol: f64) {
+        use crate::geom::vector2d::Point2;
+        let k = Kernel::default();
+        let (knots, points) = proved_pcurve(&k, surface, domain, &section(5.0), [0.0, 1.0], tol)
+            .unwrap()
+            .expect("a proved pcurve");
+        let (surf, _) =
+            crate::surface::from_parameters::from_parameters(&k, surface, domain).unwrap();
+        let rail =
+            crate::curve::from_parameters::from_parameters(&k, &section(5.0), [0.0, 1.0]).unwrap();
+        let on = |[u, v]: [f64; 2]| surf.evaluate_point(&k, Point2::new(u, v)).unwrap();
+        for w in points.windows(3) {
+            // the image's directions close to the joint, by differences along each piece
+            let near = |to: [f64; 2]| {
+                let step = [0, 1].map(|i| w[1][i] + 1e-4 * (to[i] - w[1][i]));
+                (on(step) - on(w[1])).unitize().unwrap()
+            };
+            let turn = -near(w[0]).dot(near(w[2]));
+            assert!(
+                turn > 1.0_f64.to_radians().cos(),
+                "{tol}: {turn} at {:?}",
+                w[1]
+            );
+        }
+        for (t, p) in knots[1..].windows(2).zip(points.windows(2)) {
+            assert!(on(p[0]).distance(on(p[1])) > 1e-5, "{tol}: {p:?}");
+            for i in 0..=8 {
+                let s = f64::from(i) / 8.0;
+                let at = [0, 1].map(|j| p[0][j] + s * (p[1][j] - p[0][j]));
+                let q = rail
+                    .curve
+                    .evaluate_point(&k, t[0] + s * (t[1] - t[0]))
+                    .unwrap();
+                assert!(on(at).distance(q) <= tol, "{tol}: {at:?}");
+            }
+        }
+    }
+
+    /// A wide tolerance is met by a few long pieces, which turned by up to several degrees.
+    #[test]
+    fn a_smooth_curves_pcurve_has_no_kink_at_any_tolerance() {
+        for tol in [1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 1e-5] {
+            smooth_pcurve_of_the_section(&quarter_cylinder(), [[0.0, 1.0], [0.0, 1.0]], tol);
+        }
+    }
+
     #[test]
     fn a_ruling_line_gets_a_proved_pcurve_along_it() {
         // the cylinder's line at u = 0 (x = 5, y = 0), its parameter the record's z / 10
