@@ -2079,6 +2079,8 @@ fn create_uv_trim_curves_body(
         srf_uv_domain,
     } = *pre;
 
+    // not upstream: the trims made here, mended below once their ends are on their vertices
+    let mut made = Vec::new();
     let loopuses = upward_loopuses(b, f)?;
     for lu in loopuses {
         let edgeuses = lu1::edgeuses(b, lu, None, None)?;
@@ -2145,6 +2147,7 @@ fn create_uv_trim_curves_body(
 
             let (status, max_dist_to_surf) = get_or_create_uv_trim_curve(k, b, eu, true)?;
             status?;
+            made.push(eu);
 
             mean_cs_gap += smos_max(0.0, max_dist_to_surf); // This can come back -1.0.
             max_cs_gap = smos_max(max_cs_gap, max_dist_to_surf);
@@ -2242,6 +2245,8 @@ fn create_uv_trim_curves_body(
             }
         }
     }
+
+    crate::heal::curve_cusps::mend_made_trims(k, b, &made)?;
 
     let n = total_dropped as f64;
     Ok(UvTrimCurveGaps {

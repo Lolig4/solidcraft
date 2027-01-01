@@ -2026,6 +2026,86 @@ pub fn heal_short_ended_trims(
     Ok(out)
 }
 
+/// The UV trims just made for the edge uses `made`, rebuilt where one that starts or ends in a
+/// span shorter than its edge's tolerance ([`short_ends`]) is refused for a kink or a small radius
+/// (tests 7 and 13), as [`heal_short_ended_trims`] rebuilds them, within the edge's tolerance.
+/// Such a span is left where the edge ends just past a joint of the surface, as beside a round's
+/// seam turned away from an edge: it is so short that the drop's rounding, or the move of the
+/// trim's end onto the vertex, turns it by degrees. No 3D curve and no tolerance changes, and a
+/// trim that cannot be rebuilt is left as it was made.
+///
+/// # Errors
+/// Cancellation, and the lookups' of a dangling id.
+pub(crate) fn mend_made_trims(k: &Kernel, b: &mut Brep, made: &[EdgeuseId]) -> Result<()> {
+    for &eu in made {
+        match mend_made_trim(k, b, eu) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// [`mend_made_trims`] of one edge use.
+fn mend_made_trim(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<()> {
+    let (Some(trim), Some(holder)) = eu1::uv_trim_curve(b, eu)? else {
+        return Ok(());
+    };
+    let CurveKind::BSpline(trim) = trim.kind() else {
+        return Ok(());
+    };
+    let (Some(e), Some(f)) = (eu1::edge(b, holder)?, eu1::face(b, holder)?) else {
+        return Ok(());
+    };
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(());
+    };
+    let (ivl, tol) = (b.edge(e)?.interval, edge::tolerance(b, e)?);
+    let Some(short) = short_ends(k, trim, curve, ivl, tol)? else {
+        return Ok(());
+    };
+    let trim = trim.clone();
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(());
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let ends = edge_ends(k, b, e)?;
+    let (ok, list) = check_bspline(
+        k,
+        &trim,
+        ObjectKey(u64::from(holder.index())),
+        Some(&surface),
+        Some(&ends),
+    )?;
+    let fails: Vec<f64> = [7, 13]
+        .iter()
+        .flat_map(|test| failing_params_for_test(&list, *test))
+        .collect();
+    if ok || fails.is_empty() {
+        return Ok(());
+    }
+    if let Some((mended, _)) = mended_uv_trim(
+        k,
+        b,
+        (holder, e),
+        &surface,
+        &trim,
+        Some(short),
+        &fails,
+        &ends,
+    )? {
+        eu1::set_uv_trim_curve(
+            b,
+            holder,
+            eu1::UvTrimCurveArg::New(Box::new(Curve::from(mended))),
+            0.0,
+            true,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 /// How many of the knots inside `trim`, from its start and from its end, lie nearer that end
 /// than `tol` along the edge curve `edge` it is the trim of: the knots of its short end spans.
 /// `None` where there are none, or where the trim is not one polynomial spline over all of the
@@ -2248,63 +2328,11 @@ fn heal_2d_uv_trim_cusps(
                 out.trimmed_edges.push(e);
                 continue;
             }
-            let edge_tol = edge::tolerance(b, e)?;
-            let Some(edge_curve) = b.edge(e)?.curve.as_ref() else {
+            if b.edge(e)?.curve.is_none() {
                 out.refused_trims.push((e, f, CuspRefusal::MissingGeometry));
                 continue;
-            };
-            let edge_eval = prepared_curve_for_eval(k, edge_curve)?;
-
-            let orig_gap = trim_same_parameter_gap_bound_within(
-                k,
-                &surface,
-                &edge_eval,
-                &orig_trim,
-                [ivl.min(), ivl.max()],
-                1e-12,
-                [edge_tol, edge_tol * 100.0],
-                None,
-            )?;
-            let allowed_gap = match orig_gap {
-                Some(g) if g.is_finite() && g > edge_tol => g,
-                _ => edge_tol,
-            };
-
-            // its short end spans taken out, which moves it by no more than their rounding
-            let mut mended = None;
-            if let Some(cand) = match short {
-                Some(short) => without_short_ends(orig_bs, short)?,
-                None => None,
-            } {
-                mended = validate_2d_uv_trim_candidate(
-                    k,
-                    b,
-                    holder,
-                    &surface,
-                    &edge_eval,
-                    cand,
-                    [ivl.min(), ivl.max()],
-                    &UvClamp::from_surface(k, &surface)?,
-                    allowed_gap,
-                    &ends,
-                )?;
             }
-            if mended.is_none() {
-                mended = rebuild_smooth_uv_trim(
-                    k,
-                    b,
-                    holder,
-                    &surface,
-                    &edge_eval,
-                    orig_bs,
-                    ivl,
-                    edge_tol,
-                    allowed_gap,
-                    &t_fails,
-                    &ends,
-                )?;
-            }
-            match mended {
+            match mended_uv_trim(k, b, (holder, e), &surface, orig_bs, short, &t_fails, &ends)? {
                 Some((rebuilt, gap)) => {
                     eu1::set_uv_trim_curve(
                         b,
@@ -2328,6 +2356,78 @@ fn heal_2d_uv_trim_cusps(
         }
     }
     Ok(())
+}
+
+/// The UV trim `orig` of the edge use `holder` of edge `e`, refused at the parameters `t_fails`,
+/// rebuilt smooth: without its `short` end spans where it has some and that passes, else fitted
+/// again; with its proved distance from the edge, at most the edge's tolerance or, where it is
+/// more, `orig`'s own. `None` where neither passes, or the edge has no curve.
+#[allow(clippy::too_many_arguments)]
+fn mended_uv_trim(
+    k: &Kernel,
+    b: &mut Brep,
+    (holder, e): (EdgeuseId, EdgeId),
+    surface: &Surface,
+    orig: &BSplineCurve,
+    short: Option<[usize; 2]>,
+    t_fails: &[f64],
+    ends: &EdgeEnds,
+) -> Result<Option<(BSplineCurve, f64)>> {
+    let ivl = b.edge(e)?.interval;
+    let edge_tol = edge::tolerance(b, e)?;
+    let Some(edge_curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(None);
+    };
+    let edge_eval = prepared_curve_for_eval(k, edge_curve)?;
+    let orig_gap = trim_same_parameter_gap_bound_within(
+        k,
+        surface,
+        &edge_eval,
+        &Curve::from(orig.clone()),
+        [ivl.min(), ivl.max()],
+        1e-12,
+        [edge_tol, edge_tol * 100.0],
+        None,
+    )?;
+    let allowed_gap = match orig_gap {
+        Some(g) if g.is_finite() && g > edge_tol => g,
+        _ => edge_tol,
+    };
+
+    // its short end spans taken out, which moves it by no more than their rounding
+    if let Some(cand) = match short {
+        Some(short) => without_short_ends(orig, short)?,
+        None => None,
+    } {
+        let mended = validate_2d_uv_trim_candidate(
+            k,
+            b,
+            holder,
+            surface,
+            &edge_eval,
+            cand,
+            [ivl.min(), ivl.max()],
+            &UvClamp::from_surface(k, surface)?,
+            allowed_gap,
+            ends,
+        )?;
+        if mended.is_some() {
+            return Ok(mended);
+        }
+    }
+    rebuild_smooth_uv_trim(
+        k,
+        b,
+        holder,
+        surface,
+        &edge_eval,
+        orig,
+        ivl,
+        edge_tol,
+        allowed_gap,
+        t_fails,
+        ends,
+    )
 }
 
 /// UV domain constraints for clamping closest-point projections.

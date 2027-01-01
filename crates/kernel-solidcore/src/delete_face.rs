@@ -4619,6 +4619,36 @@ mod tests {
         assert_eq!(healed.classify_point(Vec3::new(1.2, 18.0, 2.5)).unwrap(), crate::PointClass::Inside);
     }
 
+    /// The ball where three equal rounds meet taken off a box whose sides are off round numbers
+    /// by what a sketch's solve leaves, then one of the rounds along the top. The new edges end
+    /// about 1e-5 beside a joint of the upright round's circle; the curve on that
+    /// face had a piece of its own there, kinked when its end was put on the vertex, and the
+    /// body was refused.
+    #[test]
+    fn a_ball_corner_and_a_round_of_a_box_off_round_numbers_are_deleted() {
+        let deleted = |x: f64, y: f64, h: f64| {
+            let b = box_solid(Vec3::new(x, y, 0.0), Vec3::new(x + 20.0, y + 20.0, h)).unwrap();
+            let picks = [Vec3::new(x, y, 5.0), Vec3::new(x, 10.0, h), Vec3::new(10.0, y, h)];
+            let mut body = fillet(&b, &picks, 1.0).unwrap();
+            let (s, a) = (1.0 - 1.0 / 3f64.sqrt(), 1.0 - 0.5f64.sqrt());
+            for p in [Vec3::new(x + s, y + s, h - s), Vec3::new(10.0, y + a, h - a)] {
+                let (_, face) = body.nearest_face(p).unwrap();
+                body = crate::boolean_record::healed(&delete_faces(&body, &[face]).unwrap()).unwrap();
+            }
+            body
+        };
+        let want = deleted(0.0, 0.0, 10.0).volume_at(1e-8).unwrap();
+        for (x, y, h) in [
+            (2.351257983713986e-07, -5.342134824480641e-07, 9.999999709588721),
+            (2.5e-07, -5.342134824480641e-07, 9.999999709588721),
+            (7.198029989073229e-6, -2.61280042840008e-6, 10.000003350107415),
+        ] {
+            let healed = deleted(x, y, h);
+            assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
+            assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 2e-3, "{x} {y} {h}");
+        }
+    }
+
     /// A plate with a column flush at one side, the plate's top edge and the column's upright and
     /// top edges rounded alike: the column's top corner and its two rounds are deleted. The upright
     /// round keeps the edge it shares with the plate's round at the foot, whose curve on its face

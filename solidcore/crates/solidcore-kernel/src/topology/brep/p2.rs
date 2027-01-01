@@ -560,6 +560,9 @@ pub fn rebuild_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// returns the status of the edge use's own drop record; otherwise it builds a curve and
 /// attaches it as that routine does, with whatever tolerance the attaching raises.
 ///
+/// Then a trim made here that a very short end span kinks is rebuilt
+/// ([`mend_made_trims`](crate::heal::curve_cusps::mend_made_trims)).
+///
 /// The walk stops at the first failure and nothing is undone: the edge uses before the
 /// failing one keep the curves (and tolerances) they were given, the failing one is as its
 /// call left it, and the ones after it are not visited. Afterwards, on success, every edge
@@ -572,13 +575,17 @@ pub fn rebuild_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// [`get_or_create_uv_trim_curve`](eu3::get_or_create_uv_trim_curve), or the failing
 /// status it returned ([`eu3::UvTrimCurveFetch::status`]).
 pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
+    let mut made = Vec::new();
     for eu in edgeuses(b, None)? {
         if eu1::faceuse(b, eu)?.is_none() || eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
             continue;
         }
         eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        if eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
+            made.push(eu);
+        }
     }
-    Ok(())
+    crate::heal::curve_cusps::mend_made_trims(k, b, &made)
 }
 
 /// `sm_CheckAndFixUVTrimCurves` (file static, called by `SmBrep::ReadFromFile`):

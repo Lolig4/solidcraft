@@ -39,6 +39,12 @@
 //! continuous in speed, so the lifted curve stays
 //! on round-off. The check below measures it at that end, where it is furthest off.
 //!
+//! At an end of the interval a crossing within [`SHORT_END`] is no break either, where the
+//! curve still checks out so. Closing a face's loop moves a trim's end control point onto its
+//! vertex, by up to the edge's tolerance: a piece a few zone tolerances long there has control
+//! legs no longer than that move, which kinks it (check test #13). It is where a round's seam
+//! turned away from an edge leaves a joint: just beside the point opposite that edge.
+//!
 //! Deviations: not a port. The result is used only where it checks out: the curve is a
 //! B-spline kind with its NURB (B-spline, line, ellipse or circle, parabola, hyperbola)
 //! over the interval; it does not cross the cylinder's seam or leave the domain; it is
@@ -92,6 +98,11 @@ const BISECTIONS: usize = 80;
 /// span of the curve whose control points all lie within it of each other is a pole the
 /// check reports, so a joint crossing that close to another break is no break (#2427).
 const POLE: f64 = ZONE_TOL_3D / 10.0;
+
+/// A joint crossing this close to an end of the interval is no break where the curve checks
+/// out without it: the control legs of a piece that short are no longer than the move that
+/// puts a trim's end onto its vertex, and the move kinks it.
+const SHORT_END: f64 = 10.0 * ZONE_TOL_3D;
 
 /// A homogeneous point `(w x, w y, w z, w)`.
 type H4 = [f64; 4];
@@ -543,20 +554,31 @@ struct Piece {
 }
 
 /// Whether the piece over `[a, b]` of the B-spline of degree `p` with control points
-/// `pw` and `knots`, inside knot span `span`, collapses to a pole as check test #15
-/// measures one (`SmBSplineCurve::HasInternalPole`): its Bezier control points all
-/// within [`POLE`] of the first.
-fn is_pole(pw: &[H4], knots: &[f64], p: usize, span: usize, a: f64, b: f64) -> Option<bool> {
+/// `pw` and `knots`, inside knot span `span`, is no longer than `size`: its Bezier control
+/// points all within `size` of the first. With [`POLE`], whether it collapses to a pole as
+/// check test #15 measures one (`SmBSplineCurve::HasInternalPole`).
+fn is_within(
+    (pw, knots, p): (&[H4], &[f64], usize),
+    span: usize,
+    [a, b]: [f64; 2],
+    size: f64,
+) -> Option<bool> {
     let bez = bezier(pw, knots, p, span, a, b)?;
     let euclid = |[x, y, z, w]: H4| Point3::new(x / w, y / w, z / w);
     let first = euclid(*bez.first()?);
-    Some(bez.iter().all(|&q| first.closer_than(POLE, euclid(q))))
+    Some(bez.iter().all(|&q| first.closer_than(size, euclid(q))))
 }
 
 /// The UV pieces of the NURB `nurb` over `interval` on `section`: one per span between
 /// the curve's knots and its crossings of the circle's segment joints, a crossing
-/// within a pole of a knot, an end or another crossing left out.
-fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Vec<Piece>> {
+/// within a pole of a knot, an end or another crossing left out, and one within `short_end`
+/// of an end of the interval.
+fn pieces(
+    section: &Section,
+    nurb: &NurbCurve,
+    interval: &Extent1d,
+    short_end: f64,
+) -> Option<Vec<Piece>> {
     let pw: Vec<H4> = nurb
         .cpts()
         .iter()
@@ -603,12 +625,16 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
         let mut crossings = section.crossings(&xyw, a, b)?;
         crossings.sort_by(f64::total_cmp);
         let mut kept = vec![a];
+        let net = (pw.as_slice(), knots, p);
         for c in crossings {
-            if !is_pole(&pw, knots, p, span, *kept.last()?, c)? {
+            let last = *kept.last()?;
+            let size = if last == t0 { short_end } else { POLE };
+            if !is_within(net, span, [last, c], size)? {
                 kept.push(c);
             }
         }
-        while kept.len() > 1 && is_pole(&pw, knots, p, span, *kept.last()?, b)? {
+        let size = if b == t1 { short_end } else { POLE };
+        while kept.len() > 1 && is_within(net, span, [*kept.last()?, b], size)? {
             kept.pop();
         }
         breaks.extend(kept.into_iter().skip(1));
@@ -786,16 +812,39 @@ pub(crate) fn exact_uv_curve(
     let Some(nurb) = curve_nurb(curve) else {
         return Ok(None);
     };
-    let Some(pieces) = pieces(&section, nurb, interval) else {
-        return Ok(None);
-    };
+    // without the joints next to its ends where the curve checks out so, else with them
+    for short_end in [SHORT_END, POLE] {
+        let Some(pieces) = pieces(&section, nurb, interval, short_end) else {
+            continue;
+        };
+        if let Some(c) = checked_uv_curve(k, surface, uv_domain, curve, &section, &pieces)? {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
+
+/// The UV curve of `pieces` on the cylinder `surface` of `section`, `None` where it does not
+/// check out: lifted onto the surface it must be on `curve`.
+///
+/// # Errors
+///
+/// Those of [`exact_uv_curve`].
+fn checked_uv_curve(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    curve: &Curve,
+    section: &Section,
+    pieces: &[Piece],
+) -> Result<Option<BSplineCurve>> {
     let uv_tol = EFF_ZERO_PARAM
         * (1.0
             + uv_domain
                 .u_interval()
                 .length()
                 .min(uv_domain.v_interval().length()));
-    let Some(data) = join(&pieces, uv_domain, uv_tol)? else {
+    let Some(data) = join(pieces, uv_domain, uv_tol)? else {
         return Ok(None);
     };
     let Some(uv_curve) = ignored(BSplineCurve::create_canonical(&CanonicalData {
@@ -816,7 +865,7 @@ pub(crate) fn exact_uv_curve(
     // the check: lifted onto the surface, the UV curve is on the curve
     let mut worst = 0.0_f64;
     let mut size = section.radius;
-    for piece in &pieces {
+    for piece in pieces {
         let [a, b] = piece.t;
         for i in 0..=CHECK_SAMPLES {
             let t = a + (b - a) * (i as f64 / CHECK_SAMPLES as f64);
@@ -1008,6 +1057,43 @@ mod tests {
         let spans = |c: &BSplineCurve| c.knots(None).unwrap().0.len() - 1;
         // the three knots and three joint crossings, against the knots alone
         assert_eq!((spans(&uv), spans(&near)), (7, 4), "{:?}", uv.knots(None));
+    }
+
+    /// A section that ends 1e-5 past a joint, as where a round's seam is turned away from an
+    /// edge: the UV curve has no piece of that length at its end, whose control legs the move
+    /// of the end onto its vertex would kink. Both with the joint next to the end and to the
+    /// start.
+    #[test]
+    fn a_joint_next_to_an_end_is_no_break() {
+        let k = Kernel::default();
+        let (s, d) = cylinder(&k);
+        let c = section(&k, 0.5, 0.5);
+        let x = |t: f64| c.evaluate_point(&k, t).unwrap().x;
+        // over the joint at 90 degrees, between the ellipse's knots at 0 and 0.25
+        let (mut lo, mut hi) = (0.05, 0.24);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if x(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let step = 1e-5 * (0.01 / (x(lo) - x(lo + 0.01)));
+        for ivl in [
+            Extent1d::from_min_max(0.05, lo + step),
+            Extent1d::from_min_max(lo - step, 0.24),
+        ] {
+            let uv = exact_uv_curve(&k, &s, &d, &c, &ivl).unwrap().unwrap();
+            assert_eq!(uv.knots(None).unwrap().0.len(), 2, "{:?}", uv.knots(None));
+            let gap = lift_gap(&k, &s, &c, &uv);
+            assert!(gap < ON_SURFACE_REL, "{gap} off the curve");
+        }
+        // well clear of the end it is a break as before
+        let ivl = Extent1d::from_min_max(0.05, lo + 100.0 * step);
+        let uv = exact_uv_curve(&k, &s, &d, &c, &ivl).unwrap().unwrap();
+        assert_eq!(uv.knots(None).unwrap().0.len(), 3);
+        assert!(lift_gap(&k, &s, &c, &uv) < EXACT_GAP);
     }
 
     /// A constant curve inside one circle segment, away from seams and segment joints.
