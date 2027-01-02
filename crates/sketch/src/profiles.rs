@@ -136,8 +136,8 @@ impl LoopCurves {
 }
 
 impl Profile {
-    /// Whole source boundaries, certified by complete graph-piece coverage. Crossings that
-    /// subdivide the boundary, missing spans and unknown sampled geometry cannot acquire it.
+    /// Whole source boundaries, certified by complete graph-piece coverage. Parts of a divided
+    /// region, missing spans and unknown sampled geometry cannot acquire it.
     pub fn whole_curve_boundaries(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         Some((self.complete_outer.clone()?, self.complete_holes.clone()?))
     }
@@ -3589,21 +3589,19 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     }
     let unambiguous_splits = edges.len() == edge_count && alive.iter().all(|&kept| kept);
     let drawn = alive.iter().filter(|a| **a).count();
-    let degree = prune_dangling_edges(n, &edges, &mut alive);
+    prune_dangling_edges(n, &edges, &mut alive);
     let loose = alive.iter().filter(|a| **a).count() < drawn;
-    // A split within an analytic curve is transparent to boundary identity only when its
-    // other incident edges were dangling. Collapsed or overlapping edges cannot supply
-    // that proof. Complete loop coverage still checks every piece in order.
+    // A split within an analytic curve is transparent to boundary identity, whether what cut it
+    // there dangles or divides the region on the other side: the loop has to run over every
+    // piece in order ([`complete_loop`]), which no part of a divided region does. Collapsed or
+    // overlapping edges cannot supply that proof.
     let mut coverage: Vec<Option<Piece>> = edges.iter().map(|e| e.coverage).collect();
     for ((e, &kept), covered) in edges.iter().zip(&alive).zip(&mut coverage) {
-        if !kept || !e.analytic {
+        if !kept || !e.analytic || unambiguous_splits {
             continue;
         }
-        let Some((ci, _, piece, pieces)) = *covered else { continue };
-        let closed = matches!(sk.curves[ci].kind, CurveKind::Circle { .. });
-        if (closed || pieces > 1)
-            && (!unambiguous_splits || ((closed || piece > 0) && degree[e.u] != 2) || ((closed || piece + 1 < pieces) && degree[e.v] != 2))
-        {
+        let Some((ci, _, _, pieces)) = *covered else { continue };
+        if pieces > 1 || matches!(sk.curves[ci].kind, CurveKind::Circle { .. }) {
             *covered = None;
         }
     }

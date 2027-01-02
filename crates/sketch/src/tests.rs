@@ -1292,6 +1292,37 @@ fn open_line_preserves_whole_boundary_only_when_it_does_not_divide_the_region() 
     }
 }
 
+/// Lines that end on a boundary from outside divide the neighbour, not the region: its loop still
+/// runs over every piece of its own curves. The divided ring's parts are no whole boundary.
+#[test]
+fn a_boundary_stays_whole_where_lines_divide_its_neighbour() {
+    for spokes in [1, 2, 3, 6] {
+        let mut sk = Sketch::new();
+        for (r, id) in [(5.0, "hole"), (7.0, "rim"), (9.0, "outline")] {
+            sk.add_circle(v(0.0, 0.0), r, None, Some(id)).unwrap();
+        }
+        for k in 0..spokes {
+            let a = 0.4 + f64::from(k) * std::f64::consts::TAU / f64::from(spokes);
+            sk.add_line(v(7.0 * a.det_cos(), 7.0 * a.det_sin()), v(9.0 * a.det_cos(), 9.0 * a.det_sin()), None, None, None).unwrap();
+        }
+        let whole: Vec<_> = find_profiles(&sk).iter().filter_map(Profile::whole_curve_boundaries).collect();
+        assert!(whole.contains(&(vec!["rim".into()], vec![vec!["hole".into()]])), "{spokes} spokes: {whole:?}");
+        assert!(whole.contains(&(vec!["hole".into()], vec![])), "{spokes} spokes: {whole:?}");
+        assert!(whole.iter().all(|(outer, _)| !outer.contains(&"outline".into())), "{spokes} spokes: {whole:?}");
+    }
+
+    // The same for a side of a rectangle, and both halves of one a line divides stay refused.
+    let mut sk = Sketch::new();
+    let left = rect(&mut sk, [v(0.0, 0.0), v(4.0, 0.0), v(4.0, 6.0), v(0.0, 6.0)]);
+    sk.add_line(v(4.0, 2.0), v(9.0, 2.0), None, None, None).unwrap();
+    sk.add_line(v(9.0, 2.0), v(9.0, 5.0), None, None, None).unwrap();
+    sk.add_line(v(9.0, 5.0), v(4.0, 5.0), None, None, None).unwrap();
+    let profiles = find_profiles(&sk);
+    assert_eq!(profiles.len(), 2);
+    let whole: Vec<_> = profiles.iter().filter_map(Profile::whole_curve_boundaries).collect();
+    assert_eq!(whole, vec![(id_set(&sk, &left), vec![])]);
+}
+
 /// A projected line of `a`–`b` in `sk`.
 fn reference_line(sk: &mut Sketch, a: Vec2, b: Vec2) -> usize {
     let link = sk.add_link(LinkKind::Project, LinkSource::SketchCurve { sketch: 1, curve: "edge".into() }, &[LinkGeom::Line(a, b)]).unwrap();
