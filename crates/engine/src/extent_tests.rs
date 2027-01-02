@@ -286,6 +286,26 @@ fn revolve_of_a_spline_to_a_plane_turns_it_into_one_side_face() {
     }
 }
 
+/// A spline's spans stay one wall where a line cuts a span in two, whatever the spline's degree:
+/// extruded with what lies on both sides of the line, and on one side of it alone.
+#[test]
+fn a_spline_cut_by_a_line_extrudes_to_one_side_face() {
+    for degree in 2..=6 {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
+        let arch = json!([[0, 0], [0, 1.5], [1, 3], [3, 4], [5, 4.2], [7, 3.4], [8.5, 2.2], [9.3, 1], [9.8, 0.4], [10, 0]]);
+        run(&mut s, "sketch.spline.control_point", json!({"points": arch, "degree": degree}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [0, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 6]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        // The arch, the line under it and the two ends; on one side also the line that cuts it.
+        for (name, picks, faces) in [("Both", json!([{"point": [4, 0.3]}, {"point": [6, 0.3]}]), 4), ("Left", json!([{"point": [4, 0.3]}]), 5)] {
+            run(&mut s, "solid.extrude", json!({"sketch": "Arch", "distance": 2, "profiles": picks, "operation": "new_body", "name": name}));
+            assert_eq!(s.model.state().bodies.last().unwrap().body.face_count(), faces, "{name}, degree {degree}");
+        }
+    }
+}
+
 #[test]
 fn revolve_to_an_angled_plane_through_the_axis_stops_at_its_first_crossing() {
     use std::f64::consts::FRAC_1_SQRT_2;

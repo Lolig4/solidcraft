@@ -443,7 +443,7 @@ impl<'a> ExactSketchCurves<'a> {
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
-    /// whole piece of, or a trimmed part of a cubic span, either way round. A segment
+    /// whole piece of, or a trimmed part of a spline's span, either way round. A segment
     /// two curves share stays ambiguous.
     pub(crate) fn find_free_form(&self, generated: &Seg2) -> Option<String> {
         let reversed = generated.reversed();
@@ -1161,6 +1161,36 @@ mod tests {
         assert_eq!(sources.find_free_form(&different), None);
         sources.free_form.push(("s2", vec![trimmed]));
         assert_eq!(sources.find_free_form(&trimmed), None);
+    }
+
+    #[test]
+    fn a_span_of_any_degree_cut_by_a_sketch_crossing_keeps_its_source() {
+        use Vec2;
+        let points = [(0., 0.), (1., 3.), (2.5, 4.), (4., -2.), (5., 1.), (7., 5.), (8., 2.), (9., 0.), (11., 1.)];
+        let points = points.map(|(x, y)| Vec2::new(x, y));
+        let spans = (2..points.len()).map(|n| {
+            let mut p = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_DEGREE + 1];
+            p[..=n].copy_from_slice(&points[..=n]);
+            Seg2::Bezier { n: n as u8, p }
+        });
+        let quadratic = Seg2::Conic { a: points[0], apex: points[1], b: points[3], w: 1. };
+        for span in spans.chain([quadratic]) {
+            let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+            for (from, to) in [(0., 0.4), (0.4, 1.), (0.125, 0.875)] {
+                let trimmed = span.part(from, to);
+                assert_eq!(sources.find_free_form(&trimmed).as_deref(), Some("s1"), "{span:?} {from} to {to}");
+                assert_eq!(sources.find_free_form(&trimmed.reversed()).as_deref(), Some("s1"), "{span:?} {to} to {from}");
+                let bent = match trimmed {
+                    Seg2::Bezier { n, mut p } => {
+                        p[1].y += 1e-6;
+                        Seg2::Bezier { n, p }
+                    }
+                    Seg2::Conic { a, apex, b, w } => Seg2::Conic { a, apex: apex + Vec2::Y * 1e-6, b, w },
+                    other => panic!("a trimmed span keeps its kind, not {other:?}"),
+                };
+                assert_eq!(sources.find_free_form(&bent), None, "{span:?} {from} to {to}");
+            }
+        }
     }
 
     #[test]

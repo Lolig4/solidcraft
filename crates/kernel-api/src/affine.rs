@@ -153,8 +153,9 @@ pub trait Affine: Backend {
     /// The counter-clockwise angle from ray `start` to ray `end` about `center`, in radians
     /// modulo one turn. `None` for a ray not finite or of no length.
     fn counterclockwise_sweep(&self, center: Vec2, start: Vec2, end: Vec2) -> Option<f64>;
-    /// Whether the cubic `piece` is a trimmed interval of the cubic `source`, either way round.
-    /// Other segment kinds are not.
+    /// Whether the polynomial Bézier `piece` (a cubic, one of any degree, a conic of weight 1) is a
+    /// trimmed interval of `source`, one of the same degree, either way round. Other segment kinds
+    /// are not.
     fn cubic_contains(&self, source: &Seg2, piece: &Seg2) -> bool;
     /// How far the box from `min` to `max` (a body's own box) reaches along `axis` (a direction
     /// of the outer frame, any length) once the body is placed by `placement`. Tight when `axis`

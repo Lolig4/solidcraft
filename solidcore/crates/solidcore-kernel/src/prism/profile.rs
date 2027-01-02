@@ -463,31 +463,43 @@ fn bezier_points(n: u8, p: &[Point2; MAX_BEZIER_CTRL]) -> Option<&[Point2]> {
 }
 
 impl Seg2 {
-    /// Whether `piece` is the restriction of this cubic Bézier to a nonempty interval of
-    /// `[0, 1]`, in either direction, within control-point roundoff (at most 1e-9 mm).
-    /// A coordinate root only proposes an endpoint: the four controls of the
-    /// restriction must all agree, which bounds the whole curve by the convex hull property.
+    /// The control points of a polynomial Bézier segment (a cubic, one of any degree, a conic
+    /// whose apex weighs 1); `None` for the other kinds.
+    fn polynomial_controls(&self) -> Option<Vec<Point2>> {
+        match *self {
+            Self::Cubic { p0, p1, p2, p3 } => Some(vec![p0, p1, p2, p3]),
+            Self::Conic { a, apex, b, w } if w == 1.0 => Some(vec![a, apex, b]),
+            Self::Bezier { n, ref p } => bezier_points(n, p).map(<[_]>::to_vec),
+            Self::Line { .. } | Self::Arc { .. } | Self::Conic { .. } => None,
+        }
+    }
+
+    /// Whether `piece` is the restriction of this polynomial Bézier, of the same degree, to a
+    /// nonempty interval of `[0, 1]`, in either direction, within control-point roundoff (at most
+    /// 1e-9 mm). A coordinate root only proposes an endpoint: all the controls of the
+    /// restriction must agree, which bounds the whole curve by the convex hull property.
     #[must_use]
     pub fn cubic_contains(&self, piece: &Self) -> bool {
-        let (
-            Self::Cubic { p0, p1, p2, p3 },
-            Self::Cubic {
-                p0: a,
-                p1: b,
-                p2: c,
-                p3: d,
-            },
-        ) = (*self, *piece)
+        let (Some(controls), Some(part)) =
+            (self.polynomial_controls(), piece.polynomial_controls())
         else {
             return false;
         };
-        let controls = [p0, p1, p2, p3];
+        let degree = controls.len().saturating_sub(1);
+        let (&[a, b, ..], &[.., c, d]) = (part.as_slice(), part.as_slice()) else {
+            return false;
+        };
+        if part.len() != controls.len() {
+            return false;
+        }
         let mut hull = Extent2d::new();
-        for p in controls {
+        for &p in &controls {
             hull.add_point(p);
         }
+        // Each control of a restriction is as many interpolations deep as the degree.
+        let depth = 128.0 * (degree as f64 / 3.0).max(1.0);
         let tol =
-            (128.0 * f64::EPSILON * hull.min.length().max(hull.max.length()).max(1.0)).min(1e-9);
+            (depth * f64::EPSILON * hull.min.length().max(hull.max.length()).max(1.0)).min(1e-9);
         if !hull.contains_point(a, tol) || !hull.contains_point(d, tol) {
             return false;
         }
@@ -510,33 +522,37 @@ impl Seg2 {
             // Include the span ends: a crossing there can differ by roundoff in the chosen coordinate.
             let mut roots = vec![0.0, 1.0];
             let mut work = 128;
-            crate::query::tangent_edge::bernstein_roots(
-                &controls.map(|v| coord(v) - coord(p)),
-                0.0,
-                1.0,
-                48,
-                &mut work,
-                &mut roots,
-            );
+            let off: Vec<f64> = controls.iter().map(|&v| coord(v) - coord(p)).collect();
+            crate::query::tangent_edge::bernstein_roots(&off, 0.0, 1.0, 48, &mut work, &mut roots);
             roots
         };
         let ends = params(d, d - c);
-        // The blossom of the cubic: restricting to [u,v] gives B(u,u,u), B(u,u,v),
-        // B(u,v,v), B(v,v,v), equally for a reversed interval.
-        let blossom = |s, t, u| {
-            let lerp = |p: Point2, q: Point2, f: f64| p + (q - p) * f;
-            let ab = lerp(p0, p1, s);
-            let bc = lerp(p1, p2, s);
-            let cd = lerp(p2, p3, s);
-            lerp(lerp(ab, bc, t), lerp(bc, cd, t), u)
+        // The blossom: control k of the restriction to [u, v] is its value at u taken
+        // degree - k times and v taken k times, equally for a reversed interval.
+        let control = |u: f64, v: f64, k: usize| {
+            let mut row = controls.clone();
+            for step in 0..degree {
+                let f = if step < k { v } else { u };
+                for (i, next) in (1..row.len()).enumerate() {
+                    if let (Some(&p), Some(&q)) = (row.get(i), row.get(next)) {
+                        if let Some(at) = row.get_mut(i) {
+                            *at = p + (q - p) * f;
+                        }
+                    }
+                }
+                row.pop();
+            }
+            row.first().copied().unwrap_or(Vec2::UNDEF)
         };
         params(a, b - a).into_iter().any(|u| {
-            blossom(u, u, u).distance(a) <= tol
+            control(u, u, 0).distance(a) <= tol
                 && ends.iter().copied().any(|v| {
                     u != v
-                        && blossom(v, v, v).distance(d) <= tol
-                        && blossom(u, u, v).distance(b) <= tol
-                        && blossom(u, v, v).distance(c) <= tol
+                        && part
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .all(|(k, p)| control(u, v, k).distance(*p) <= tol)
                 })
         })
     }

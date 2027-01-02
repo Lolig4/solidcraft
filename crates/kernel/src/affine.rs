@@ -370,8 +370,9 @@ pub fn counterclockwise_sweep(center: Vec2, start: Vec2, end: Vec2) -> Option<f6
     }
 }
 
-/// Whether the cubic `piece` is a trimmed interval of the cubic `source`, either way round.
-/// Other segment kinds are not.
+/// Whether the polynomial Bézier `piece` (a cubic, one of any degree, a conic of weight 1) is a
+/// trimmed interval of `source`, one of the same degree, either way round. Other segment kinds are
+/// not.
 pub fn cubic_contains(source: &Seg2, piece: &Seg2) -> bool {
     match which(OpKind::Affine) {
         #[cfg(feature = "solidcore")]
