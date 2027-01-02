@@ -742,6 +742,27 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
+        // No blend that can't be opened over a hole keeps material over its mouth: where the
+        // material it adds stands over one, the face gives way as one whose hole it would shut.
+        let what = "keeping the holes under the added material open";
+        for lid in &raised.unopened_lids {
+            let columns = ops
+                .extrude(&plane, std::slice::from_ref(lid), room.below, room.room)
+                .map_err(failed(what))?;
+            for column in &columns {
+                if ops
+                    .boolean(&fill, column, CarryOnBool::Intersect)
+                    .map_err(failed(what))?
+                    .is_some()
+                {
+                    let refused = crate::Error::Refused {
+                        operation: "blend",
+                        reason: "a hole in the face, under the material the blend adds, can't be opened over",
+                    };
+                    return Err(Some(StepFailure { what, cause: StepCause::Kernel(refused) }));
+                }
+            }
+        }
         let prism = ops
             .thicken_both_sides(&sheet, room.thickness)
             .map_err(failed("thickening the flat face's sheet"))?;

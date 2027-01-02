@@ -611,6 +611,9 @@ pub struct Raised {
     /// Whether one of the holes in the face is in neither of these: a blend that covers it can't be
     /// opened over it.
     pub unopened: bool,
+    /// The lids ([`Raised::lids`]) of those holes of [`Raised::unopened`] the reading can put a
+    /// mouth to: a blend that adds material over one of them would shut it.
+    pub unopened_lids: Vec<Region2>,
     /// The lids of those holes that something standing beside them covers in part
     /// ([`open_beside_a_foot`]).
     pub covered: Vec<Region2>,
@@ -964,9 +967,20 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     };
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o, depth));
     if !feet.is_empty() && !deep.iter().all(square) {
+        // No mouth is opened over here: the opening straight out of the face is not the hole's where
+        // it does not run square. Those over no square hole give their lids, for a blend that would
+        // add material over one.
+        let mut unopened_lids = Vec::new();
+        for (at, m) in mouths.iter().enumerate() {
+            let below = deep.iter().any(|h| square(h) && m.outline.holds(middle(h)) == Some(true));
+            if !below {
+                unopened_lids.extend(out.lids.get(at).cloned());
+            }
+        }
         return Ok(Raised {
             faces,
             unopened: !out.lids.is_empty(),
+            unopened_lids,
             lids: out.lids,
             lid_depth: out.lid_depth,
             short: out.short,
@@ -1030,6 +1044,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 None => None,
             };
             out.unopened |= open.is_none();
+            // a blend that adds material over this mouth would shut a hole it can't open
+            if open.is_none() {
+                let lid = out.lids.get(at).cloned();
+                out.unopened_lids.extend(lid);
+            }
             out.open.extend(open.into_iter().flatten());
             continue;
         }

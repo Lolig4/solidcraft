@@ -11620,6 +11620,9 @@ pub struct Raised {
     pub aside_feet: Vec<solidcore_record::Region2>,
     /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
     pub unopened: bool,
+    /// The lids of those holes of `unopened` the reading can put a mouth to: a blend that adds
+    /// material over one of them would shut it.
+    pub unopened_lids: Vec<solidcore_record::Region2>,
     /// The lids of the holes that something standing beside them covers in part.
     pub covered: Vec<solidcore_record::Region2>,
     /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
@@ -11727,6 +11730,11 @@ pub fn raised_ordered(
                     .map(solidcore_convert::record_region2)
                     .collect(),
                 unopened: raised.unopened,
+                unopened_lids: raised
+                    .unopened_lids
+                    .iter()
+                    .map(solidcore_convert::record_region2)
+                    .collect(),
                 covered: raised
                     .covered
                     .iter()
