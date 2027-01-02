@@ -2833,6 +2833,7 @@ mod flush_side_that_dips_saved;
 mod flush_slot_cut_saved;
 mod foot_round_second_try;
 mod g2_setback_corner_saved;
+mod gap_beside_a_line_joins;
 mod gltf_import;
 mod graze_corner_intersect_saved;
 mod graze_side_saved;

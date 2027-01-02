@@ -582,8 +582,9 @@ fn matched_pair(
 /// operands. Solid operands whose union is [`Error::NotSolid`], or leaves one of the solids open
 /// to the outside ([`BooleanFailure::SolidLeaks`]), are united once more in reverse order, and
 /// keep that refusal unless it gives a proved solid; after a leak also unless that solid holds
-/// the operands' whole boundaries ([`Held::holds_all`]). The inputs and the attributes
-/// that carry their provenance are kept.
+/// the operands' whole boundaries ([`Held::holds_all`]). A leak of both orders is tried once more
+/// with the lines a solid touches itself along put on its faces ([`union_where_touching`]). The
+/// inputs and the attributes that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
     if inputs.iter().any(|(_, body)| body.is_poisoned()) {
@@ -614,10 +615,15 @@ fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
             // a piece that ends a rounding from the other operand's face (#29354).
             let cb = read_locked(b, |b| brep_copy(k, b))?;
             let ca = read_locked(a, |a| brep_copy(k, a))?;
-            return match union_other_way_round(k, cb, ca, expect, leaks)? {
-                Some(again) => Ok(again),
-                None => first,
-            };
+            if let Some(again) = union_other_way_round(k, cb, ca, expect, leaks)? {
+                return Ok(again);
+            }
+            if leaks {
+                if let Some(again) = union_where_touching(k, a, b, expect)? {
+                    return Ok(again);
+                }
+            }
+            return first;
         }
         let Err(original) = first else {
             return first.and_then(|done| {
@@ -714,7 +720,11 @@ pub fn union_after_leak(a: &Body, b: &Body) -> Result<Option<Body>> {
         if !expect.solid() {
             return Ok(Done::Empty);
         }
-        Ok(union_other_way_round(k, cb, ca, expect, true)?.unwrap_or(Done::Empty))
+        let again = match union_other_way_round(k, cb, ca, expect, true)? {
+            Some(again) => Some(again),
+            None => union_where_touching(k, a, b, expect)?,
+        };
+        Ok(again.unwrap_or(Done::Empty))
     })?;
     result(d, Ok(None))
 }
@@ -746,6 +756,45 @@ fn union_other_way_round(
         }
     }
     Ok(Some(again))
+}
+
+/// The union of copies of two solids, one of which touches itself along a line that lies inside one
+/// of its faces: a leaning wall that stands on a plate on its lower edge alone. Nothing of the line
+/// is on the plate's face, so a part that fills the gap beside the wall has its edge there related
+/// to the wall's only, and the wall's solid opens to the outside. So the other solid is imprinted
+/// first, which puts the line on the face, and the copies of the line are made one edge. `None`
+/// where no copies were, and where the union is no proved solid that holds both operands.
+fn union_where_touching(
+    k: &mut Kernel,
+    a: &Body,
+    b: &Body,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
+    for (touching, other) in [(a, b), (b, a)] {
+        let mut x = read_locked(touching, |x| brep_copy(k, x))?;
+        let mut tool = read_locked(other, |x| brep_copy(k, x))?;
+        let imprinted = (|| {
+            sized_tolerances(k, &mut x, &mut tool)?;
+            matched_tolerances(k, &mut x, &mut tool)?;
+            let options = MergeOptions::new(false, true, false, false, true);
+            let mut r =
+                sm::boolean_with_options(k, x, tool, BooleanOperation::Imprint, options)?.result;
+            let glued = sm::glue_touching_edges_and_cracks(k, &mut r)?;
+            Ok((glued > 0).then_some(r))
+        })();
+        let x = match imprinted {
+            Ok(Some(x)) => x,
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => continue,
+        };
+        let other = read_locked(other, |x| brep_copy(k, x))?;
+        if let Some(done) = union_other_way_round(k, x, other, expect, true)? {
+            return Ok(Some(done));
+        }
+    }
+    Ok(None)
 }
 
 fn radial_sector_failure(error: &SolidError) -> bool {
@@ -1953,6 +2002,70 @@ mod tests {
                 at,
             })
         );
+    }
+
+    /// The prism along x from `from` to `to` on the polygon `profile` in y and z.
+    fn prism_along_x(profile: &[[f64; 2]], from: f64, to: f64) -> Body {
+        use crate::sweep::{extrude, Curve, DraftCorner};
+        let at = |p: &[f64; 2]| [from, p[0], p[1]];
+        let sides: Vec<Curve> = profile
+            .iter()
+            .zip(profile.iter().cycle().skip(1))
+            .map(|(p, q)| Curve::Line {
+                start: at(p),
+                end: at(q),
+            })
+            .collect();
+        let corner = DraftCorner::default();
+        extrude(&sides, [1.0, 0.0, 0.0], to - from, 0.0, corner, true).unwrap()
+    }
+
+    /// A leaning bar stands on a plate on its lower edge alone, held by a post beside it. A part
+    /// that fills the gap between its underside and the plate, down to the plate's top or into it,
+    /// as wide as the bar or narrower, is united with it, in either order.
+    #[test]
+    fn the_gap_beside_a_line_a_solid_touches_itself_along_is_filled() {
+        all_fixes();
+        let join = |a: &Body, b: &Body| union_copies(a, b).unwrap().expect("a body");
+        let plate = make_box([-10.0, 0.0, 0.0], [20.0, 20.0, 5.0]).unwrap();
+        let post = prism_along_x(
+            &[[3.0, 5.0], [17.0, 5.0], [17.0, 20.0], [3.0, 20.0]],
+            4.0,
+            6.0,
+        );
+        let beam = prism_along_x(
+            &[[3.0, 16.0], [17.0, 16.0], [17.0, 20.0], [3.0, 20.0]],
+            -3.0,
+            5.0,
+        );
+        let bar = prism_along_x(
+            &[[7.0, 5.0], [15.0, 7.0], [14.0, 18.0], [5.0, 18.0]],
+            -3.0,
+            3.0,
+        );
+        let part = join(&join(&join(&plate, &post), &beam), &bar);
+        let volume = |b: &Body| b.volume(1e-9).unwrap();
+        // the gap's section, a triangle of height 2 on the 8.3 from the line to the filler's foot
+        let gap = 8.3;
+        let mut wrong = Vec::new();
+        for (low, what) in [(None, "on the plate"), (Some([7.1, 3.5]), "into the plate")] {
+            let mut profile = vec![[7.0, 5.0], [15.0, 7.0], [15.3, 5.0]];
+            profile.extend(low);
+            for half in [3.0, 2.0] {
+                let filler = prism_along_x(&profile, -half, half);
+                let whole = volume(&part) + gap * 2.0 * half;
+                for (a, b, order) in [(&part, &filler, ""), (&filler, &part, ", filler first")] {
+                    let got = union_copies(a, b).map(|filled| {
+                        let filled = filled.expect("a body");
+                        (filled.check(CheckLevel::All).is_ok(), volume(&filled))
+                    });
+                    if !matches!(got, Ok((true, got)) if (got - whole).abs() < 1e-6) {
+                        wrong.push(format!("{what}, {half}{order}: {got:?} for {whole}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

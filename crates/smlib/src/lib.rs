@@ -207,7 +207,7 @@ impl Error {
 
     /// Whether a union left one of its solids open to the outside
     /// (`BooleanFailure::SolidLeaks`), for which it is tried once more in reverse order.
-    pub(crate) fn is_solid_leak(&self) -> bool {
+    pub fn is_solid_leak(&self) -> bool {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p4::manifold_boolean") && msg.contains("merged into the outside"))
     }
 

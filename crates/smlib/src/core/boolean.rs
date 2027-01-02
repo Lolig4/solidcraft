@@ -162,14 +162,14 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
 ///
 /// Not upstream: when the level-by-level union fails with the classification's own typed
 /// refusal ([`Error::NotOneFoot`], `compute_point_parameters` finding no single nearest point
-/// on a face's surface) or a shared-edge radial-sector failure in `make_faceuse`, the same
-/// bodies are united once more on fresh copies, one at a time against the result so far
+/// on a face's surface), a shared-edge radial-sector failure in `make_faceuse`, or a solid left
+/// open to the outside ([`Error::is_solid_leak`]; [`ops::union_copies`] has more ways then), the
+/// same bodies are united once more on fresh copies, one at a time against the result so far
 /// ([`union_one_by_one`]). The union of solids is the same set whichever pairing computes it,
 /// and a pair the level scheme cannot classify may classify fine against the accumulated body,
 /// or recover via [`ops::union_copies`], so a join of many bodies that fails one pairing is
-/// built instead of refused (SolidCraft issue #16552). Any other failure — a deliberate refusal
-/// such as the solid leak, an unported step, a cancellation — keeps its own error; so does a
-/// failure of the retry.
+/// built instead of refused (SolidCraft issue #16552). Any other failure — an unported step, a
+/// cancellation — keeps its own error; so does a failure of the retry.
 pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
     if bodies.is_empty() || bodies.len() > crate::MAX_UNION_BREPS {
         return Err(Error::Argument);
@@ -189,7 +189,7 @@ pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
                 Err(e) => Err(e),
             }
         }
-        Err(first) if first.is_radial_sector_failure() => {
+        Err(first) if first.is_radial_sector_failure() || first.is_solid_leak() => {
             let fresh = copies(bodies)?;
             match union_one_by_one(fresh) {
                 Ok(b) => Ok(b),
@@ -237,7 +237,7 @@ fn boolean_pair(a: &Body, b: &Body) -> Result<Option<Body>> {
 /// [`union_all`] of `bodies` tagged each as its own operand, in order
 /// ([`super::history::tag`]): the tagged copies are the union's to consume, so they are not
 /// copied again, as in [`boolean_tagged`]. Keeps [`union_all`]'s `NotOneFoot` and
-/// radial-sector one-by-one retries (#16552) on fresh tagged copies. A failure's dump gets
+/// radial-sector and leak one-by-one retries (#16552) on fresh tagged copies. A failure's dump gets
 /// `bodies`.
 pub(crate) fn union_all_tagged(bodies: &[&Body]) -> Result<Body> {
     if bodies.is_empty() || bodies.len() > crate::MAX_UNION_BREPS {
@@ -256,7 +256,7 @@ pub(crate) fn union_all_tagged(bodies: &[&Body]) -> Result<Body> {
                 Err(e) => Err(e),
             }
         }
-        Err(first) if first.is_radial_sector_failure() => {
+        Err(first) if first.is_radial_sector_failure() || first.is_solid_leak() => {
             let fresh = tag_all()?;
             match union_one_by_one(fresh) {
                 Ok(b) => Ok(b),

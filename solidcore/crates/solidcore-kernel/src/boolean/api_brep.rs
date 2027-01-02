@@ -572,6 +572,18 @@ pub(crate) fn glue_self_touching_edges(
     Ok(glue_copies_sharing_ends(k, b, cracks)?.len())
 }
 
+/// Not upstream: the copies of each line a solid touches itself along made one edge, also where one
+/// of them lies inside a face (a crack edge, with that face on both of its sides). A union leaves
+/// those copies apart; for the operand of a union that failed so, imprinted with where the other
+/// one meets it. The number of edges glued away.
+///
+/// # Errors
+///
+/// Those of the gluing a boolean starts with.
+pub fn glue_touching_edges_and_cracks(k: &mut Kernel, b: &mut Brep) -> Result<usize> {
+    glue_self_touching_edges(k, b, Cracks::Glued)
+}
+
 /// Whether every pair of copies in `needed` ended in one edge: the edges are joined by the
 /// pairs `glued` glued (`(surviving, deleted)`, each copy glued into the first of its bucket),
 /// so two copies are one edge when the glued pairs connect them, directly or through a third
