@@ -592,13 +592,21 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
 }
 
+/// SMLib's test of a surface with a corner where its two directions are parallel.
+const FLAT_CORNER_TEST: &str = "SmSurface::Test #1 Bad Surf FlatCorner";
+
 /// Whether `failure` fails a test that makes the body unusable: one that is neither a warning
 /// about a curve's shape ([`WARNING_TESTS`]) nor about how a curve is stored ([`STORAGE_TESTS`]).
 /// Those alone leave a valid edge (a boolean takes a part that comes in with them), so a body
 /// that fails only them is kept; any other failed test (a face's edges coincide, an edge near a
-/// seam) is one a modelling operation on the body is refused for.
+/// seam) is one a modelling operation on the body is refused for. A flat corner
+/// ([`FLAT_CORNER_TEST`]) is waived only for a part that came in with it, so a body made here
+/// must not have one.
 pub(crate) fn fails_beyond_warnings(failure: &CheckFailure) -> bool {
-    failure.tests.iter().any(|t| !matches_named_test(&t.name, WARNING_TESTS) && !matches_named_test(&t.name, STORAGE_TESTS))
+    let waived = |name: &str| {
+        !matches_named_test(name, &[FLAT_CORNER_TEST]) && (matches_named_test(name, WARNING_TESTS) || matches_named_test(name, STORAGE_TESTS))
+    };
+    failure.tests.iter().any(|t| !waived(&t.name))
 }
 
 /// SMLib's test of a curve or trim with a span whose control points coincide.
@@ -804,6 +812,10 @@ pub(crate) fn cut_keeps_untouched_fold(body: &Body, detail: &str, checks: &[soli
 /// say a curve has a near-kink, a slow or zero-speed point or repeated control points: its
 /// shape is still a valid edge, as other kernels take it (solidcore#3653). Test #9 and #10
 /// (`ERROR: Curve kinks back on itself`) are not here.
+///
+/// A surface whose sides leave a corner in one direction ([`FLAT_CORNER_TEST`]) is among them: a
+/// round that runs out to a point, as another system writes it. Its points and the face on it are
+/// well defined; only the normal there is a limit.
 const WARNING_TESTS: &[&str] = &[
     "SmBSplineCurve::Test #3 Warn Coincident CPts",
     "SmBSplineCurve::Test #4 Warn Coincident CPts",
@@ -817,6 +829,7 @@ const WARNING_TESTS: &[&str] = &[
     "SmBSplineCurve::Test #14 Bad CurveCusp",
     "SmBSplineCurve::Test #15 Bad Repeated CPts",
     "SmPolarConversion::Test #3 Angles",
+    FLAT_CORNER_TEST,
 ];
 
 /// Whether `detail`, the check of a step's result, fails only [`WARNING_TESTS`], each of which
@@ -2518,6 +2531,81 @@ mod tests {
         assert!(accepts_inherited(Some(&cut), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(Some(&cut.clone().without_history()), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
+    }
+
+    /// A 10 mm high prism on the triangle (0, 0), (10, 0), (0, 10), whose top is a bilinear
+    /// surface with its fourth corner in the middle of the side at x = 0: the two sides that meet
+    /// there run in one line, as in a round that runs out to a point in a file's part.
+    fn prism_with_a_flat_corner() -> Body {
+        use solidcore_record::brep::{Curve2, Loop, Surface};
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let around = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [0.0, 5.0]];
+        let outer = Loop2::polygon(&around.map(|p| Vec2::new(p[0], p[1])));
+        let mut rec = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap().record().clone();
+        let ends = |e: u32| rec.edges[e as usize].vertices.map(|v| rec.vertices[v as usize].point);
+        let of_face = |f: &solidcore_record::brep::Face| -> Vec<u32> {
+            f.loops.iter().flat_map(|l| if let Loop::Edges { edges } = l { edges.iter().map(|e| e.edge).collect() } else { Vec::new() }).collect()
+        };
+        let top = rec.faces.iter().position(|f| of_face(f).iter().all(|e| ends(*e).iter().all(|p| p[2] > 9.0))).expect("the top");
+        let corner = |p: [f64; 3]| -> [f64; 2] {
+            let i = around.iter().position(|a| (a[0] - p[0]).hypot(a[1] - p[1]) < 1e-9).expect("a corner of the top");
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]][i]
+        };
+        let trims: std::collections::HashMap<u32, ([f64; 2], Vec<[f64; 2]>)> =
+            of_face(&rec.faces[top]).iter().map(|e| (*e, (rec.edges[*e as usize].interval, ends(*e).map(corner).to_vec()))).collect();
+        assert_eq!(trims.len(), 4, "a side for each side of the surface");
+        let at = |i: usize| [around[i][0], around[i][1], 10.0];
+        let knots = vec![0.0, 0.0, 10.0, 10.0];
+        rec.faces[top].domain = [[0.0, 10.0]; 2];
+        rec.faces[top].surface = Surface::Spline { u_knots: knots.clone(), v_knots: knots, points: vec![vec![at(0), at(3)], vec![at(1), at(2)]] };
+        for l in &mut rec.faces[top].loops {
+            let Loop::Edges { edges } = l else { continue };
+            for oe in edges {
+                let ([t0, t1], points) = trims[&oe.edge].clone();
+                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points };
+            }
+        }
+        Body::from_record(rec).unwrap()
+    }
+
+    /// A part that comes in with a surface whose sides meet in one line at a corner, as a round
+    /// that runs out to a point, is worked on away from it: a cut and a moved face leave that
+    /// surface as it came. A step that has such a corner of its own is still refused.
+    #[test]
+    fn a_part_that_came_in_with_a_flat_corner_can_be_worked_on() {
+        use solidcore_record::Vec3;
+        let part = prism_with_a_flat_corner();
+        let came = failing_check(&part).unwrap().into_failure().expect("the flat corner fails SMLib's check");
+        assert!(came.tests.iter().all(|t| matches_named_test(&t.name, &[FLAT_CORNER_TEST])), "only the corner: {came}");
+        assert!(fails_beyond_warnings(&came), "a body made here must not have one: {came}");
+        let tool = crate::box_solid(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        for mode in [Validation::EachFeature, Validation::EachStep] {
+            let steps: [(&str, f64, Result<Body>, bool); 2] = [
+                {
+                    let (cut, deferred) = validating(mode, || crate::boolean(&part, &tool, crate::BoolOp::Cut));
+                    ("cut", 492.0, cut.map(|b| b.expect("a body")), deferred)
+                },
+                {
+                    let (moved, deferred) = validating(mode, || crate::offset_backend::offset_faces(&part, &[Vec3::new(3.0, 3.0, 0.0)], 2.0));
+                    ("moved face", 600.0, moved.map(|m| m.0), deferred)
+                },
+            ];
+            for (what, volume, body, deferred) in steps {
+                let body = body.unwrap_or_else(|e| panic!("{mode:?}, {what}: {e}"));
+                if deferred {
+                    check_kept(&body).unwrap_or_else(|e| panic!("{mode:?}, {what}: {e}"));
+                }
+                let got = crate::measure(&body).unwrap().volume;
+                assert!((got - volume).abs() < 1e-6, "{mode:?}, {what}: {got}");
+                let kept = failing_check(&body).unwrap().into_failure().expect("the surface is as it came");
+                assert_eq!(kept.tests.iter().map(|t| t.times).sum::<usize>(), came.tests.iter().map(|t| t.times).sum::<usize>(), "{kept}");
+            }
+        }
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let flat =
+            format!("{FLAT_CORNER_TEST}: Surface Su and Sv Tangents in at least one corner are parallel (tolerance=   0.5) [owner SmBSplineSurface]");
+        assert!(inherited_warnings_only(&format!("1 failed tests:\n{flat}"), &[Ok(report(&flat))]));
+        assert!(!inherited_warnings_only(&format!("1 failed tests:\n{flat}"), &[Ok(report(""))]), "the step's own corner");
     }
 
     /// A 10 mm box whose face at x = 0 is a bicubic surface. It is that square, and it runs one way
