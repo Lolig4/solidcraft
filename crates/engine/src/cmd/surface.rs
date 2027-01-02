@@ -14965,7 +14965,8 @@ mod tests {
     /// and the trim of the test above (#32867), the sheet's tolerance 0.014 then, where 0.64.0
     /// refused the thicken ("not a closed solid"). Opened now, the patch is made again with its
     /// working tolerance (the Make family's pending change): the rebuild says the sheet came out
-    /// differently and keeps it as saved, and Undo shows the rebuilt sheet, which thickens.
+    /// differently and keeps it as saved, which thickens here too, and Undo shows the rebuilt
+    /// sheet, which thickens to the same.
     #[test]
     fn a_large_patch_saved_by_0_64_0_is_made_again_and_thickens() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/large-patch-trimmed-0.64.0.sc");
@@ -14974,16 +14975,23 @@ mod tests {
         let said = s.settle_recheck(true).join(" ");
         // 0.64.0's trim kept 9 edges of the sheet, the rebuilt one 8: kept as saved until Undo.
         assert!(said.contains("A~sheet came out differently"), "{said}");
-        assert!(
-            s.execute("surface.thicken", &json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"})).is_err(),
-            "as saved it still does not thicken"
-        );
-        run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "surface.thicken", json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"}));
         let (h, r) = (10_000.0_f64, 10_000.000_02_f64);
         let want = 2000.0 * (std::f64::consts::PI * r * r - 4.0 * (r * r * cad_geom::det::DetMath::det_acos(h / r) - h * (r * r - h * h).sqrt()));
-        let v = volume(&s, "Slab");
-        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}, after: {said}");
+        let edges = |s: &Session| s.world_state().unwrap().body("A~sheet").unwrap().body.edge_count();
+        let saved = edges(&s);
+        let thickens = |s: &mut Session, sheet: &str| {
+            run(s, "surface.thicken", json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"}));
+            let v = volume(s, "Slab");
+            assert!((v - want).abs() < 1e-9 * want, "{sheet}: {v} against {want}, after: {said}");
+            assert!(!s.world_state().unwrap().body("Slab").unwrap().body.is_surface());
+            run(s, "edit.undo", json!({}));
+        };
+        thickens(&mut s, "as saved");
+        // The sheet kept as saved gives way to the design as it opened, which this build rebuilds:
+        // other edges (9 against 8), and it thickens to the same.
+        run(&mut s, "edit.undo", json!({}));
+        assert_ne!(edges(&s), saved, "the sheet the rebuild gives, not the one kept as saved");
+        thickens(&mut s, "rebuilt");
     }
 
     /// `patch-square-rim-g1-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI: a
