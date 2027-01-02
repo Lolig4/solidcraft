@@ -6,7 +6,9 @@ use std::f64::consts::PI;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
-use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
+use solidcore::query::api_queries::{
+    brep_bounding_box, edge_closest_point, face_bounding_box, face_get_boundary_loops,
+};
 
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
@@ -27565,5 +27567,76 @@ fn a_branch_rounded_where_it_leaves_a_cylinder_moves_out_on_every_side() {
         assert_eq!(body.counts().unwrap(), drawn.counts().unwrap(), "moved {t}");
         let failures = body.check(crate::CheckLevel::All).unwrap().failures;
         assert_eq!(failures, 0, "moved {t}");
+    }
+}
+
+/// A plate 12 x 6 x 5 from x = -12, cut by a round of radius `r` whose top touches the side y = 6
+/// at x = 0, and by a box below y = 6 - r past x = -r.
+fn plate_with_a_cusp(r: f64) -> Body {
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-12.0, 0.0, 0.0], [12.0, 6.0, 5.0]).unwrap();
+    let round = make_cylinder([0.0, 6.0 - r, -1.0], r, 8.0).unwrap();
+    let under = make_box([-r, 6.0 - r - 20.0, -1.0], [r + 1.0, 20.0, 8.0]).unwrap();
+    cut(cut(plate, round), under)
+}
+
+/// `face`'s loops, each an edge that the loop uses twice (the spur) or `None`.
+fn spur_of(body: &Body, o: &Order) -> Option<(usize, usize)> {
+    let brep = body.lock();
+    for (index, &f) in o.faces.iter().enumerate() {
+        let loops = face_get_boundary_loops(&brep, f).unwrap();
+        let mut at = 0;
+        for &count in &loops.edge_counts {
+            let used = &loops.edges[at..at + count];
+            for (i, e) in used.iter().enumerate() {
+                if used[i + 1..].contains(e) {
+                    return Some((index, count));
+                }
+            }
+            at += count;
+        }
+    }
+    None
+}
+
+/// A side tangent to a round at a cusp, moved inwards, crosses the round at `-t` and `+t`; only
+/// the crossing at `-t` is a corner of the body, the other lying on the round's continuation
+/// outside it. Where the other was taken, the side carried an edge from `-t` to `+t` with its own
+/// face on both sides and the body reached `+t`: r 3 by -0.1 gave 16 edges and +0.7681 for 15 and
+/// -0.7681, the volume and the seven faces right.
+#[test]
+fn cusp_side_offset_keeps_the_corner_that_is_in_the_body() {
+    all_fixes();
+    let k = Kernel::default();
+    for r in [1.0_f64, 2.0, 3.0, 5.0] {
+        for d in [-0.03_f64, -0.1, -0.3] {
+            let body = plate_with_a_cusp(r);
+            let o = order(&body);
+            let side = face(&body, &o, |x| {
+                (x.min.y - 6.0).abs() < 1e-6 && (x.max.y - 6.0).abs() < 1e-6
+            });
+            offset_faces(&body, &o, &[side], d).unwrap_or_else(|e| panic!("r {r} by {d}: {e}"));
+            let t = (r * r - (r + d) * (r + d)).sqrt();
+            let w = r + d;
+            let arc = w * t / 2.0 + r * r / 2.0 * det::asin(w / r);
+            let want = 5.0 * ((12.0 - r) * (6.0 - r) + 12.0 * w - arc);
+            let got = volume(&body);
+            assert!(rel(got, want) < 1e-9, "r {r} by {d}: {got} against {want}");
+            let bb = brep_bounding_box(&k, &body.lock(), true).unwrap();
+            assert!(
+                (bb.max.x + t).abs() < 1e-6,
+                "r {r} by {d}: x reaches {}",
+                bb.max.x
+            );
+            assert_eq!(body.counts().unwrap(), [7, 15, 10], "r {r} by {d}");
+            let o = order(&body);
+            assert_eq!(spur_of(&body, &o), None, "r {r} by {d}");
+            let failures = body.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "r {r} by {d}");
+        }
     }
 }

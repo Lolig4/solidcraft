@@ -7636,6 +7636,7 @@ impl OffsetGeometryCreation {
 
             let mut found = false;
             let mut found_dist = BIG_DOUBLE;
+            let mut found_key = 0.0;
             let mut found_param = 0.0;
 
             // If we have no candidate TrimPoints found by intersecting the 3DCurve with other
@@ -7681,6 +7682,28 @@ impl OffsetGeometryCreation {
 
             // search every solution for the one closest to the BaseVertex to use as the trimPoint
             let base_point = brep.vertex_point(base_vertex)?;
+            // Not upstream: beside a knife-edge tangency, a plane tangent to a curved face
+            // along an edge whose new surfaces cross (`OffsetExecutive::crosses_at`,
+            // `edgeuse_is_coincident_tangent_sector`), a plane moved into the round cuts a
+            // curve through the tangency twice, about as far on each side of it (`√(2 r δ)`
+            // for a round of radius `r` moved `δ`), and the nearer of the two no longer says
+            // which is the corner. Only the cut on the curved face's own side is one; the other
+            // lies on the curved surface's continuation past the face, which no face bounds.
+            // Every edge ending at the tangency's vertex ends at that one cut, so a cut as far
+            // on the other side counts as `side_tol` farther from the vertex here.
+            let side_tol = 10.0 * self.this_approx_tol_3d;
+            let knife_sides =
+                Self::knife_edge_sides(k, brep, &*executive, base_vertex, base_edge, tan_tol_deg)?;
+            let beside_knife_edge = |pnt: Point3| -> f64 {
+                if knife_sides
+                    .iter()
+                    .all(|&(at, into_curved)| (pnt - at).dot(into_curved) >= -side_tol)
+                {
+                    0.0
+                } else {
+                    side_tol
+                }
+            };
             // Not upstream (WR-673, #2174; the fork's
             // tangency-labs/smlib@7ee0876): an open edge's second trim point is where its
             // other vertex goes, never the first trim point again reached round a closed 3D
@@ -7764,12 +7787,17 @@ impl OffsetGeometryCreation {
 
                     // search for the best solution
                     let dist_moved = distance(pnt, base_point);
+                    let key = beside_knife_edge(pnt);
                     if open_second && dist_moved < again_dist && (at_first(t)? || first_again(t)?) {
                         again_dist = dist_moved;
                     }
-                    if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
+                    if dist_moved + key < found_dist + found_key
+                        && !at_first(t)?
+                        && !first_again(t)?
+                    {
                         found_param = t;
                         found_dist = dist_moved;
+                        found_key = key;
                         found = true;
                         found_at = Some(ix);
                         found_twin = is_twin;
@@ -7781,10 +7809,15 @@ impl OffsetGeometryCreation {
                     let t = sol.end.param(0)?;
                     let pnt = curve_of(brep, curve_3d)?.evaluate_point(k, t)?;
                     let dist_moved = distance(pnt, base_point);
+                    let key = beside_knife_edge(pnt);
 
-                    if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
+                    if dist_moved + key < found_dist + found_key
+                        && !at_first(t)?
+                        && !first_again(t)?
+                    {
                         found_param = t;
                         found_dist = dist_moved;
+                        found_key = key;
                         found = true;
                         found_at = Some(ix);
                         found_twin = false;
@@ -8010,6 +8043,94 @@ impl OffsetGeometryCreation {
         } else {
             Ok(None)
         }
+    }
+
+    /// Not upstream: the curved faces' sides at the knife-edge tangencies
+    /// through `vertex`. For each edge at the vertex, other than `base_edge`, that a plane and
+    /// a curved face meet tangentially in the input
+    /// (`edgeuse_is_coincident_tangent_sector`) and whose new surfaces cross
+    /// (`OffsetExecutive::crosses_at`), the vertex's point and the binormal there pointing into
+    /// the curved face or, for a shell, into the open face the wall offset crosses (the two
+    /// sides `mate_edges` tells apart for such an edge itself). A plane moved into the round
+    /// cuts a curve through the tangency on both sides of it, and only the cut on that side
+    /// lies on the face.
+    ///
+    /// # Errors
+    ///
+    /// The geometry's: of the binormal evaluation, of a surface's kind, of a dangling id.
+    fn knife_edge_sides<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+        base_edge: O,
+        tan_tol_deg: f64,
+    ) -> Result<Vec<(Point3, Vec3)>> {
+        let mut sides = Vec::new();
+        let at = brep.vertex_point(vertex)?;
+        for edge in brep.vertex_edges(vertex)? {
+            if edge == base_edge {
+                continue;
+            }
+            for eu in brep.edge_edgeuses(edge)? {
+                if brep.edgeuse_vertex(eu)? != Some(vertex)
+                    || !executive.crosses_at(eu)
+                    || !brep.edgeuse_is_coincident_tangent_sector(k, eu, tan_tol_deg)?
+                {
+                    continue;
+                }
+                let Some(radial) = brep.edgeuse_radial(eu)? else {
+                    continue;
+                };
+                let (Some(one), Some(two)) = (brep.edgeuse_face(eu)?, brep.edgeuse_face(radial)?)
+                else {
+                    continue;
+                };
+                // the side is the open face's, where a shell's wall offset crosses it
+                let shell_faces = executive.shell_faces();
+                let mut open = None;
+                for u in [eu, radial] {
+                    let Some(face) = brep.edgeuse_face(u)? else {
+                        continue;
+                    };
+                    if contains(&shell_faces, &face) {
+                        open = Some(u);
+                    }
+                }
+                let side = match open {
+                    Some(open) => open,
+                    None => match (
+                        Self::face_is_plane(brep, one)?,
+                        Self::face_is_plane(brep, two)?,
+                    ) {
+                        // the plane beside the round: the cut on the round's own side
+                        (true, false) => radial,
+                        (false, true) => eu,
+                        // two planes meet at an angle, and two curved faces are no round
+                        _ => continue,
+                    },
+                };
+                sides.push((at, brep.edgeuse_middle_binormal(k, side)?));
+                break;
+            }
+        }
+        Ok(sides)
+    }
+
+    /// Whether `face`'s surface is a plane.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling surface handle; a face without a surface is no
+    /// plane.
+    fn face_is_plane<O: ClassObject>(brep: &impl OffsetBrep<O>, face: O) -> Result<bool> {
+        let Some(surface) = brep.face_surface(face)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            surface_of(brep, surface)?.kind(),
+            SurfaceKind::Plane(_)
+        ))
     }
 
     /// (not upstream, #24625) The natural interval of `curve_3d`, the offset of base edge use
