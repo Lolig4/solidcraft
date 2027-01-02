@@ -701,10 +701,7 @@ fn keep_lines_at_rounds(s: &mut Session) {
         if s.doc.apply_dimension_values(&vals, &mut fitted).is_err() {
             continue;
         }
-        // The same edit may take copies out of a pattern, or add some to another: the places then
-        // belong to other points than the stored ones at their positions in the list.
-        let same = stored.points.len() == fitted.points.len() && stored.points.iter().zip(&fitted.points).all(|(p, q)| p.id == q.id);
-        if !same || !fitted.fit_rounds_to_radii() {
+        if !fitted.fit_rounds_to_radii() {
             continue;
         }
         let places: Vec<_> = fitted.points.iter().map(|p| p.pos).collect();
@@ -712,9 +709,14 @@ fn keep_lines_at_rounds(s: &mut Session) {
         if !solved || fitted.points.iter().zip(&places).any(|(p, at)| p.pos.dist(*at) > 1e-6) {
             continue;
         }
+        // The same edit may take copies out of a pattern, or add some to another: a place belongs to
+        // the stored point of its id, wherever that is in the list. A copy that goes keeps its own.
+        let places: HashMap<&str, _> = fitted.points.iter().zip(places).map(|(p, at)| (p.id.as_str(), at)).collect();
         let mut kept = stored.clone();
-        for (p, at) in kept.points.iter_mut().zip(places) {
-            p.pos = at;
+        for p in &mut kept.points {
+            if let Some(at) = places.get(p.id.as_str()) {
+                p.pos = *at;
+            }
         }
         let _ = sketch_store::write(s.doc_mut(), *id, kept);
     }
