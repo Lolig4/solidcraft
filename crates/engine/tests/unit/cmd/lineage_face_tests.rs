@@ -1560,8 +1560,8 @@ fn a_numbered_face_of_a_pattern_copy_keeps_to_its_copy_when_another_moves_there(
     // The second copy now stands where the first was picked.
     assert_ne!(face_at_middle(&mut s, at), copy);
     assert_eq!(found_face(&s, &copy, at), Some(copy.clone()));
-    // The link reads the copy it was made from, at 22.5 degrees now. Its straight edges have no
-    // names to carry them through a turn, so it keeps its outline and asks to be picked again.
+    // The link reads the copy it was made from, at 22.5 degrees now. The faces across its edges
+    // carry its outline through the turn: it is the one that copy's face picked now gives.
     let id = s.doc.find_feature("FaceLink").map(|f| f.id).unwrap();
     let state = s.model.state();
     let link = serde_json::to_value(&state.sketches.iter().find(|k| k.feature == id).unwrap().sketch).unwrap();
@@ -1569,8 +1569,14 @@ fn a_numbered_face_of_a_pattern_copy_keeps_to_its_copy_when_another_moves_there(
     let slope = read[1].as_f64().unwrap() / read[0].as_f64().unwrap();
     assert!((slope - (std::f64::consts::SQRT_2 - 1.0)).abs() < 0.05, "{link}");
     let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
-    assert!(warning.as_deref().is_some_and(|w| w.contains("pick the face again")), "{warning:?}");
-    assert_same_points(&linked_points(&s, "FaceLink"), &before);
+    assert_eq!(warning, None);
+    let (sin, cos) = 22.5f64.to_radians().sin_cos();
+    let turned = [RIB_END[0] * cos, RIB_END[0] * sin, RIB_END[2]];
+    assert_eq!(face_at_middle(&mut s, turned), copy);
+    project(&mut s, "Fresh", json!({"face": turned}));
+    let now = linked_points(&s, "FaceLink");
+    assert!(now.iter().zip(&before).any(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) > 1.0), "{before:?} {now:?}");
+    assert_same_points(&now, &linked_points(&s, "Fresh"));
     // The sketch's copy has turned from its saved plane: it asks to be picked again.
     let sketch = s.doc.find_feature("OnCopy").map(|f| f.id).unwrap();
     let error = s.model.results.iter().find(|r| r.id == sketch).and_then(|r| r.error.clone());

@@ -4506,7 +4506,13 @@ pub(crate) fn refresh_sketch_links_with(
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
-                        sk.update_link_sided(&l.id, &geom, &edge_names, edge_sides, &pieces)
+                        // An annotation plane keeps a dimension the reading drops, so an edge that
+                        // may be several is no reason to refuse its link (RFC 0025).
+                        if sketch_id.is_some_and(|id| doc.feature(id).is_none() && doc.annotations.plane(id).is_some()) {
+                            sk.update_link_keeping(&l.id, &geom, &edge_names, edge_sides, &pieces)
+                        } else {
+                            sk.update_link_sided(&l.id, &geom, &edge_names, edge_sides, &pieces)
+                        }
                     } else {
                         sk.update_link_detail(&l.id, &geom)
                     }

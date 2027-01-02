@@ -627,6 +627,17 @@ impl Link {
     }
 }
 
+/// What a link is read for ([`Sketch::update_link_from`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Its source as it is now ([`Sketch::update_link_sided`]).
+    Again,
+    /// The same, where dropped dimensions are kept ([`Sketch::update_link_keeping`]).
+    Keeping,
+    /// Another source, picked on purpose ([`Sketch::relink`]).
+    Picked,
+}
+
 /// What [`Sketch::pair_by_sides`] found.
 struct SidePairs {
     /// (held curve, fresh piece): one edge, each once.
@@ -2299,17 +2310,31 @@ impl Sketch {
         sides: &[Vec<String>],
         pieces: &[(usize, usize)],
     ) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, sides, pieces, false)
+        self.update_link_from(id, geom, names, sides, pieces, Reading::Again)
+    }
+
+    /// [`Sketch::update_link_sided`] for an annotation plane, which keeps a dimension the reading
+    /// drops ([`Sketch::keep_dimensions`]) and looks for its edge by name afterwards: an edge that
+    /// may be several now loses that dimension at most, and is no reason to refuse the reading.
+    pub fn update_link_keeping(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        names: &[String],
+        sides: &[Vec<String>],
+        pieces: &[(usize, usize)],
+    ) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, sides, pieces, Reading::Keeping)
     }
 
     /// [`Sketch::update_link_named_detail`] for a source picked on purpose to replace the link's
     /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
     /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
     pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String], sides: &[Vec<String>]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, sides, &[], true)
+        self.update_link_from(id, geom, names, sides, &[], Reading::Picked)
     }
 
-    /// [`Sketch::update_link_sided`]; with `picked`, [`Sketch::relink`].
+    /// [`Sketch::update_link_sided`], or what else `reading` says.
     fn update_link_from(
         &mut self,
         id: &str,
@@ -2317,8 +2342,9 @@ impl Sketch {
         names: &[String],
         sides: &[Vec<String>],
         pieces: &[(usize, usize)],
-        picked: bool,
+        reading: Reading,
     ) -> Result<LinkUpdate> {
+        let picked = reading == Reading::Picked;
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2447,11 +2473,12 @@ impl Sketch {
             identities = pairs;
         }
         // The held curves whose edge can't be told that the sketch's constraints name, with those
-        // constraints. The sketch is kept for them alone.
+        // constraints. The sketch is kept for them alone: an annotation plane keeps the dimension
+        // instead ([`Sketch::update_link_keeping`]).
         let unsure: Vec<(&Unsure, String, Vec<String>)> = by_side
             .iter()
             .flat_map(|s| &s.unsure)
-            .filter(|_| by_name.is_none())
+            .filter(|_| by_name.is_none() && reading != Reading::Keeping)
             .filter_map(|u| {
                 let ci = *self.link_curves(id).get(u.held)?;
                 let on: Vec<String> = self.constraints.iter().filter(|k| k.kind.indices().1.contains(&ci)).map(|k| k.id.clone()).collect();
