@@ -718,8 +718,12 @@ pub fn detect_bridge_for_solver<'s>(
     }
 
     // Room proof 2: both vertical wall-cylinder seam edges leave v_start / v_end along
-    // `+base_normal` and have strictly more length than `R`, keeping `U_0` and `U_1` inside
-    // the walls and corner cylinder.
+    // `+base_normal` and have more length than `R`, keeping `U_0` and `U_1` inside the walls
+    // and corner cylinder. A round may come to exactly `R`: its rail then ends on the seam's
+    // far end, the foot the wall stands on, and the wall and the corner cylinder are taken
+    // whole, as the base plane cuts them; shorter, its rail would run past the foot. A
+    // chamfer's flanks end on their own seams to `P`, whose depth is its own case (#12127),
+    // still refused there.
     let [u0, u1] = spec.wall_rail_ends();
     for ((((se_i, s_len), v_i), f_wall), u_i) in [(se0, seam_lengths[0]), (se1, seam_lengths[1])]
         .into_iter()
@@ -727,7 +731,8 @@ pub fn detect_bridge_for_solver<'s>(
         .zip([wf0, wf1])
         .zip([u0, u1])
     {
-        if big_r >= s_len - tol {
+        let longest = if chord { s_len - tol } else { s_len + tol };
+        if big_r > longest {
             return Ok(None);
         }
         let Some(dir) = edge_tangent_leaving(k, target, se_i, v_i)? else {
